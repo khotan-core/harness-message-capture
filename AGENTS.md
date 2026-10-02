@@ -16,6 +16,33 @@ Agent brief for `harness-message-capture`. Humans read `README.md`.
 > releasing — bump the version in the monorepo, let the merge publish it, then
 > tag here to ship binaries.
 
+## Working from the Khotan monorepo
+
+These rules apply when you work in `tools/harness-message-capture/` inside the monorepo. There they
+replace the release steps in [After the user approves a change](#after-the-user-approves-a-change)
+and [Ship after a change lands on `main`](#ship-after-a-change-lands-on-main), which describe this
+mirror. Never run those steps' `git push origin main` from the monorepo.
+
+- **It is Rust, not JavaScript.** Build and test it with `cargo` from inside its own directory
+  (`cargo build --release --locked`, `cargo test --locked`). It is not a workspace member,
+  `bun install` does not see it, and the monorepo has no root `Cargo.toml` — do not add one.
+- **A merge publishes immediately.** `.github/workflows/harness-publish.yml` splits the prefix and
+  pushes it to this mirror's `main` on every merge to the monorepo's `main`. Unlike the template
+  mirrors it publishes to `main` rather than a staging branch, because that is what `install.sh` is
+  served from — **a merge changes what a fresh `curl | bash` installs as soon as the workflow
+  finishes.**
+- **To ship binaries:** bump `version` in `Cargo.toml` in the monorepo, merge (which publishes), then
+  tag this mirror `v<version>`. The workflow never tags; the tag stays a human step.
+- **Cut release commits in the monorepo, never on this mirror.** `Release vX.Y.Z` is a real commit
+  that bumps `Cargo.toml`, `Cargo.lock`, and `README.md`. Made on the mirror, it leaves an upstream
+  commit the monorepo does not have, and the next publish fails its ancestry assertion rather than
+  force-pushing. Recover with `git subtree pull`, never `--force`.
+- **`.github/workflows/release.yml` is dormant in the monorepo and must stay.** GitHub only discovers
+  workflows at the monorepo's root, so it never runs from there — but it is part of the published
+  tree, and deleting it would delete this mirror's release automation on the next push.
+- **Merge monorepo pull requests that touch this folder with a merge commit**, never squash or
+  rebase. The folder was imported with `git subtree add`, and publication depends on that ancestry.
+
 ## Project overview
 
 macOS background agent that tails local AI coding-agent transcripts (Cursor, Claude Code, Codex), redacts secrets on device, and POSTs redacted lines to the Khotan organization pinned by each customer repository.
