@@ -2,7 +2,9 @@ mod agent;
 mod capture;
 mod config;
 mod destination;
+mod devin;
 mod docs;
+mod hooks;
 mod log;
 mod picker;
 mod reader;
@@ -50,6 +52,7 @@ fn run() -> Result<()> {
         "read" => read_cmd(&args[2..]),
         "clear-queue" => clear_queue(&args[2..]),
         "docs" => docs_cmd(&args[2..]),
+        "repair-hooks" => repair_hooks(),
         "update" | "install" => update::run(&args[2..]),
         "version" => {
             update::print_version();
@@ -84,8 +87,26 @@ fn print_help() {
            khotan-observer run-once     Single scan + upload pass, then exit\n\
            khotan-observer receive      Local ingest server (writes to an inbox dir)\n\
            khotan-observer read         Inspect inbox messages (--thread, --session, --tool)\n\
-           khotan-observer clear-queue --yes  Permanently discard queued records\n"
+           khotan-observer clear-queue --yes  Permanently discard queued records\n\
+           khotan-observer repair-hooks Remove agent hooks that call the retired Bun recorder\n"
     );
+}
+
+fn repair_hooks() -> Result<()> {
+    let repaired = hooks::repair()?;
+    if repaired.is_empty() {
+        println!("No dead recorder hooks found.");
+        return Ok(());
+    }
+    for done in repaired {
+        println!(
+            "Removed {} dead recorder hook(s) from {}",
+            done.removed,
+            done.path.display()
+        );
+        println!("  backup: {}", done.backup.display());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -453,6 +474,15 @@ fn status() -> Result<()> {
         }
     );
     println!("inbox dir    : {}", receiver::default_inbox().display());
+    let dead = hooks::dead_hooks();
+    if dead.is_empty() {
+        println!("dead hooks   : none");
+    } else {
+        println!("dead hooks   : run khotan-observer repair-hooks");
+        for (path, count) in dead {
+            println!("  {} ({count})", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -509,7 +539,7 @@ fn watch(args: &[String]) -> Result<()> {
     })
     .context("create fs watcher")?;
 
-    for s in &srcs {
+    for s in srcs.iter().filter(|s| s.watchable()) {
         // Best-effort: a missing/again-permissioned dir shouldn't kill the daemon.
         let _ = watcher.watch(&s.root, RecursiveMode::Recursive);
     }
@@ -524,7 +554,7 @@ fn watch(args: &[String]) -> Result<()> {
         started.elapsed().as_millis(),
     );
     if srcs.is_empty() {
-        log::warn("No Cursor, Claude, or Codex folders");
+        log::warn("No Cursor, Claude, Codex, or Devin folders");
     }
     update::warn_if_stale();
 
@@ -661,12 +691,12 @@ fn scan_and_ship(
     let mut repos: BTreeMap<(String, Option<String>), log::Activity> = BTreeMap::new();
     let mut offsets_changed = false;
     for file in files {
-        match file.route {
-            Some(route) => match spool.append(&route, &file.records) {
+        match &file.route {
+            Some(route) => match spool.append(route, &file.records) {
                 Ok(()) => {
                     repo_entry(&mut repos, &route.label, Some(file.tool)).captured +=
                         file.records.len();
-                    offsets.set(file.offset_key, file.next_offset);
+                    offsets.commit(&file);
                     offsets_changed = true;
                 }
                 Err(_) => {
@@ -675,13 +705,13 @@ fn scan_and_ship(
                 }
             },
             None => {
-                if let Some(warn) = file.route_warning {
+                if let Some(warn) = &file.route_warning {
                     let entry = repo_entry(&mut repos, &warn.label, Some(&warn.tool));
                     entry.skipped += file.records.len();
-                    entry.set_means(log::Tone::Warning, warn.means);
+                    entry.set_means(log::Tone::Warning, warn.means.clone());
                 }
                 if file.advance_unrouted {
-                    offsets.set(file.offset_key, file.next_offset);
+                    offsets.commit(&file);
                     offsets_changed = true;
                 }
             }

@@ -45,7 +45,7 @@ mirror. Never run those steps' `git push origin main` from the monorepo.
 
 ## Project overview
 
-macOS background agent that tails local AI coding-agent transcripts (Cursor, Claude Code, Codex), redacts secrets on device, and POSTs redacted lines to the Khotan organization pinned by each customer repository.
+macOS background agent that tails local AI coding-agent transcripts (Cursor, Claude Code, Codex, Devin CLI), redacts secrets on device, and POSTs redacted lines to the Khotan organization pinned by each customer repository.
 
 Crate name: `harness-message-capture`. Binary name: `khotan-observer`. Rust 2021 edition. Single package. `license = "UNLICENSED"` and `publish = false` in `Cargo.toml`. No crates.io publish. macOS only (`aarch64-apple-darwin`, `x86_64-apple-darwin`).
 
@@ -73,7 +73,9 @@ A push to `main` does not publish a binary. Only a `v*` tag does. Never leave `C
 
 | Module | Role |
 | --- | --- |
-| `src/main.rs` | CLI: `configure`, `run`, `start`, `stop`, `logs`, `uninstall`, `status`, `docs`, `run-once`, `receive`, `read`, `clear-queue` |
+| `src/main.rs` | CLI: `configure`, `run`, `start`, `stop`, `logs`, `uninstall`, `status`, `docs`, `run-once`, `receive`, `read`, `clear-queue`, `repair-hooks` |
+| `src/devin.rs` | Read Devin CLI's `sessions.db` main chain through `/usr/bin/sqlite3` |
+| `src/hooks.rs` | Remove dead hooks the retired Bun recorder left in agent settings |
 | `src/docs.rs` | Embedded log glossary from `dist/help.md`; `docs` and `docs --write` |
 | `src/picker.rs` | Raw-mode checkbox list behind a bare `configure` |
 | `src/sources.rs` | Discover transcript roots that exist on disk |
@@ -101,6 +103,11 @@ Transcript roots (only if the directory exists):
 | Cursor | `~/.cursor/projects/**/*.jsonl` |
 | Claude Code | `~/.claude/projects/**/*.jsonl` |
 | Codex | `~/.codex/sessions/**/*.jsonl` |
+| Devin CLI | `~/.local/share/devin/cli/sessions.db` (polled, not watched) |
+
+Devin's `transcripts/*.json` exist only for `--export` sessions. Do not read them: the database has every session, and reading both would send each message twice. The Devin cursor key is `<sessions.db path>#<session id>`, and its value is the next `node_id` to read.
+
+The observer registers no agent hooks. Do not add hook-based capture: Devin hook payloads carry no reply text, and a second capture path duplicates records.
 
 A destination is a repo-local env file (`env.khotan.local` or `.env.khotan.local`) with `KHOTAN_API_URL`, `KHOTAN_API_KEY`, and `KHOTAN_ORG_ID`. The uploader checks `GET /api/v1/me` and fails closed unless the key's organization matches `KHOTAN_ORG_ID`. API keys are read at send time. Do not copy them into records, queue metadata, or logs.
 

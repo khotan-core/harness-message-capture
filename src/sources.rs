@@ -1,4 +1,5 @@
 use crate::config::home;
+use crate::devin;
 use std::path::PathBuf;
 
 /// A watched transcript root for a specific coding agent.
@@ -6,6 +7,29 @@ use std::path::PathBuf;
 pub struct Source {
     pub tool: &'static str,
     pub root: PathBuf,
+}
+
+impl Source {
+    /// Transcript files under this root. Devin CLI keeps every session in one
+    /// SQLite database; every other tool writes `*.jsonl`.
+    pub fn files(&self) -> Vec<PathBuf> {
+        if self.tool == "devin" {
+            let db = self.root.join(devin::DB_NAME);
+            if db.is_file() {
+                vec![db]
+            } else {
+                Vec::new()
+            }
+        } else {
+            jsonl_files(&self.root)
+        }
+    }
+
+    /// Reading Devin's database touches its `-shm` file, so a file watch on
+    /// that folder would wake the observer on its own reads. It is polled.
+    pub fn watchable(&self) -> bool {
+        self.tool != "devin"
+    }
 }
 
 /// Known local transcript locations. Only roots that exist are returned, so an
@@ -16,6 +40,10 @@ pub fn discover() -> Vec<Source> {
         ("claude", h.join(".claude").join("projects")),
         ("codex", h.join(".codex").join("sessions")),
         ("cursor", h.join(".cursor").join("projects")),
+        (
+            "devin",
+            h.join(".local").join("share").join("devin").join("cli"),
+        ),
     ];
     candidates
         .into_iter()

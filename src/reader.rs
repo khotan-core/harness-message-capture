@@ -82,6 +82,7 @@ pub fn extract_message(line: &str) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(line).ok()?;
 
     // Cursor agent transcripts: {"role":"user"|"assistant","message":{"content":[...]}}
+    // Devin chat messages: {"role":"user"|"assistant"|"tool","content":"…","tool_calls":[{"name"}]}
     if let Some(role) = v.get("role").and_then(|r| r.as_str()) {
         if let Some(text) =
             message_text(v.get("message")).or_else(|| content_text(v.get("content")))
@@ -89,6 +90,16 @@ pub fn extract_message(line: &str) -> Option<(String, String)> {
             if !text.trim().is_empty() {
                 return Some((role.to_string(), text));
             }
+        }
+        let tools: Vec<&str> = v
+            .get("tool_calls")
+            .and_then(|calls| calls.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|call| call.get("name").and_then(|n| n.as_str()))
+            .collect();
+        if !tools.is_empty() {
+            return Some((role.to_string(), format!("<tool {}>", tools.join(", "))));
         }
         // role present but no text — still useful for tool/system events
         if matches!(role, "user" | "assistant" | "system" | "tool") {
@@ -214,6 +225,15 @@ mod tests {
     fn falls_back_for_unknown_shapes() {
         assert!(extract_message(r#"{"foo":1}"#).is_none());
         assert!(extract_message("not-json").is_none());
+    }
+
+    #[test]
+    fn extracts_devin_chat_messages() {
+        let (role, text) = extract_message(r#"{"role":"user","content":"list files"}"#).unwrap();
+        assert_eq!((role.as_str(), text.as_str()), ("user", "list files"));
+        let call = r#"{"role":"assistant","content":"","tool_calls":[{"id":"exec:0","name":"exec","arguments":{}}]}"#;
+        let (role, text) = extract_message(call).unwrap();
+        assert_eq!((role.as_str(), text.as_str()), ("assistant", "<tool exec>"));
     }
 
     #[test]

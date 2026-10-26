@@ -42,6 +42,22 @@ sed \
   "$ROOT/dist/install.sh" > "$patched"
 chmod +x "$patched"
 
+# A throwaway home, so the installer never edits this machine's agent config.
+# It holds one dead recorder hook next to one working hook.
+fake_home="$install_root/home"
+mkdir -p "$fake_home/.claude"
+dead='\"/bin/bun\" \"/nowhere/Khotan/Agent Message Capture/releases/v0.1.0/bin/agent-message-capture\" record'
+cat > "$fake_home/.claude/settings.json" <<JSON
+{
+  "theme": "dark",
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": "$dead"}]}],
+    "PreToolUse": [{"matcher": "exec", "hooks": [{"type": "command", "command": "./check.sh"}]}]
+  }
+}
+JSON
+
+HOME="$fake_home" \
 KHOTAN_OBSERVER_BIN_DIR="$install_root/bin" \
 KHOTAN_OBSERVER_SKIP_CONFIGURE=1 \
   bash "$patched"
@@ -49,5 +65,21 @@ KHOTAN_OBSERVER_SKIP_CONFIGURE=1 \
 [[ -x "$install_root/bin/khotan-observer" ]] || { echo "FAIL: binary not installed" >&2; exit 1; }
 "$install_root/bin/khotan-observer" 2>&1 | head -1 | grep -q "khotan-observer" \
   || { echo "FAIL: binary did not print help banner" >&2; exit 1; }
+
+settings="$(cat "$fake_home/.claude/settings.json")"
+grep -q 'Agent Message Capture' <<<"$settings" \
+  && { echo "FAIL: dead recorder hook was not removed" >&2; exit 1; }
+grep -q './check.sh' <<<"$settings" && grep -q '"theme": "dark"' <<<"$settings" \
+  || { echo "FAIL: repair removed a working hook or setting" >&2; exit 1; }
+
+# A binary that cannot run must stop the install before any config changes.
+printf '#!/bin/sh\nexit 1\n' > "$fake_release/$ASSET"
+shasum -a 256 "$fake_release/$ASSET" | awk '{print $1}' > "$fake_release/${ASSET}.sha256"
+if HOME="$fake_home" KHOTAN_OBSERVER_BIN_DIR="$install_root/broken" \
+  KHOTAN_OBSERVER_SKIP_CONFIGURE=1 bash "$patched" >/dev/null 2>&1; then
+  echo "FAIL: installer accepted a binary that does not run" >&2; exit 1
+fi
+[[ ! -e "$install_root/broken/khotan-observer" ]] \
+  || { echo "FAIL: broken binary was installed" >&2; exit 1; }
 
 echo "PASS: offline installer smoke test"

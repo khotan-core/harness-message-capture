@@ -1,8 +1,9 @@
 use crate::config::state_dir;
 use crate::destination::{self, RouteRef};
+use crate::devin;
 use crate::record::{now_ms, Record, SCHEMA};
 use crate::redact;
-use crate::sources::{jsonl_files, Source};
+use crate::sources::Source;
 use crate::workspace::WorkspaceIndex;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -46,8 +47,14 @@ impl Offsets {
         self.map.insert(key, val);
     }
 
+    /// Tracked transcript files. A Devin session counts as one.
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// Record a file's progress once its records are queued or skipped.
+    pub fn commit(&mut self, file: &CapturedFile) {
+        self.set(file.offset_key.clone(), file.next_offset);
     }
 }
 
@@ -78,6 +85,8 @@ pub struct CapturedFile {
     pub route: Option<RouteRef>,
     pub records: Vec<Record>,
     pub offset_key: String,
+    /// The next byte to read for JSONL, or the next `node_id` for a Devin
+    /// session, whose key is `<sessions.db path>#<session id>`.
     pub next_offset: u64,
     pub route_warning: Option<RouteWarning>,
     pub advance_unrouted: bool,
@@ -94,12 +103,161 @@ pub fn collect_new(
 ) -> Vec<CapturedFile> {
     let mut captured = Vec::new();
     for src in sources {
-        for file in jsonl_files(&src.root) {
+        for file in src.files() {
+            if src.tool == "devin" {
+                captured.extend(read_devin_db(src, &file, offsets, allow_repos));
+                continue;
+            }
             match read_file(src, &file, offsets, workspaces, allow_repos) {
                 Ok(Some(result)) => captured.push(result),
                 Ok(None) | Err(_) => continue,
             }
         }
+    }
+    captured
+}
+
+struct Routing {
+    route: Option<RouteRef>,
+    warning: Option<RouteWarning>,
+    advance_unrouted: bool,
+}
+
+/// Decide where a transcript's records go. Every source shares these rules.
+fn route_for(
+    tool: &str,
+    workspace_result: Result<Option<PathBuf>, &'static str>,
+    project: &str,
+    allow_repos: &[String],
+) -> Routing {
+    let (route, warning, advance_unrouted) = match workspace_result {
+        Err(_) => (
+            None,
+            Some(RouteWarning::new(
+                project,
+                tool,
+                "Same encoded path matches two checkouts",
+            )),
+            false,
+        ),
+        Ok(Some(workspace)) if !destination::workspace_allowed(&workspace, allow_repos) => {
+            let name = workspace
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| project.to_string());
+            (
+                None,
+                Some(RouteWarning::new(
+                    name,
+                    tool,
+                    "Repo is real, but not on the allow list",
+                )),
+                true,
+            )
+        }
+        Ok(Some(workspace)) => match destination::resolve(&workspace) {
+            Ok(route) => (route, None, true),
+            Err(_) => (
+                None,
+                Some(RouteWarning::new(
+                    project,
+                    tool,
+                    "Repo found, dest file missing fields or conflicts",
+                )),
+                false,
+            ),
+        },
+        Ok(None) => (
+            None,
+            Some(RouteWarning::new(
+                project,
+                tool,
+                "Chat has no project folder",
+            )),
+            true,
+        ),
+    };
+    Routing {
+        route,
+        warning,
+        advance_unrouted,
+    }
+}
+
+/// One captured file per Devin session whose conversation moved past its
+/// cursor. Each line is Devin's own `chat_message` JSON, and `seq` is the
+/// `node_id`. A database that cannot be read now is tried again next pass.
+fn read_devin_db(
+    src: &Source,
+    db: &Path,
+    offsets: &Offsets,
+    allow_repos: &[String],
+) -> Vec<CapturedFile> {
+    let Ok(sessions) = devin::sessions(db) else {
+        return Vec::new();
+    };
+    let mut captured = Vec::new();
+    for session in sessions {
+        let key = format!("{}#{}", db.display(), session.id);
+        let mut from = offsets.get(&key);
+        if session.head + 1 == from {
+            continue;
+        }
+        // Node ids only grow, so a head below the cursor means a rebuilt session.
+        if session.head + 1 < from {
+            from = 0;
+        }
+        let Ok(nodes) = devin::chain_from(db, &session, from) else {
+            continue;
+        };
+        let Some(next_offset) = nodes.last().map(|node| node.node_id + 1) else {
+            // Only system context so far. Move the cursor without queueing.
+            captured.push(CapturedFile {
+                tool: src.tool,
+                route: None,
+                records: Vec::new(),
+                offset_key: key,
+                next_offset: session.head + 1,
+                route_warning: None,
+                advance_unrouted: true,
+            });
+            continue;
+        };
+        let project = session
+            .working_directory
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.tool.to_string());
+        let routing = route_for(
+            src.tool,
+            Ok(session.working_directory.clone()),
+            &project,
+            allow_repos,
+        );
+        let records = nodes
+            .into_iter()
+            .map(|node| Record {
+                schema: SCHEMA.to_string(),
+                tool: src.tool.to_string(),
+                project: project.clone(),
+                session_id: session.id.clone(),
+                thread_id: Some(session.id.clone()),
+                agent_role: Some("root".to_string()),
+                seq: Some(node.node_id),
+                captured_at_ms: now_ms(),
+                line: redact::scrub(&node.message),
+            })
+            .collect();
+        captured.push(CapturedFile {
+            tool: src.tool,
+            route: routing.route,
+            records,
+            offset_key: key,
+            next_offset,
+            route_warning: routing.warning,
+            advance_unrouted: routing.advance_unrouted,
+        });
     }
     captured
 }
@@ -141,53 +299,7 @@ fn read_file(
         .ok()
         .and_then(|path| path.as_deref());
     let provenance = provenance(src.tool, file, &src.root, workspace);
-    let (route, route_warning, advance_unrouted) = match workspace_result {
-        Err(_) => (
-            None,
-            Some(RouteWarning::new(
-                &provenance.project,
-                src.tool,
-                "Same encoded path matches two checkouts",
-            )),
-            false,
-        ),
-        Ok(Some(workspace)) if !destination::workspace_allowed(&workspace, allow_repos) => {
-            let name = workspace
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| provenance.project.clone());
-            (
-                None,
-                Some(RouteWarning::new(
-                    name,
-                    src.tool,
-                    "Repo is real, but not on the allow list",
-                )),
-                true,
-            )
-        }
-        Ok(Some(workspace)) => match destination::resolve(&workspace) {
-            Ok(route) => (route, None, true),
-            Err(_) => (
-                None,
-                Some(RouteWarning::new(
-                    &provenance.project,
-                    src.tool,
-                    "Repo found, dest file missing fields or conflicts",
-                )),
-                false,
-            ),
-        },
-        Ok(None) => (
-            None,
-            Some(RouteWarning::new(
-                &provenance.project,
-                src.tool,
-                "Chat has no project folder",
-            )),
-            true,
-        ),
-    };
+    let routing = route_for(src.tool, workspace_result, &provenance.project, allow_repos);
     let mut records = Vec::new();
     let complete = &buf[..=last_nl];
     let mut cursor = 0usize;
@@ -215,12 +327,12 @@ fn read_file(
 
     Ok(Some(CapturedFile {
         tool: src.tool,
-        route,
+        route: routing.route,
         records,
         offset_key: key,
         next_offset: offset + last_nl as u64 + 1,
-        route_warning,
-        advance_unrouted,
+        route_warning: routing.warning,
+        advance_unrouted: routing.advance_unrouted,
     }))
 }
 
@@ -620,6 +732,59 @@ mod tests {
         assert_eq!(second_pass.len(), 1);
         assert_eq!(second_pass[0].records.len(), 1);
         assert_eq!(second_pass[0].records[0].seq, Some(first.len() as u64));
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn devin_sessions_route_by_working_directory_and_resume_by_node() {
+        let temp = temp_dir("devin");
+        let workspace = temp.join("customer");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(
+            workspace.join("env.khotan.local"),
+            "KHOTAN_API_URL='https://customer.example'\nKHOTAN_API_KEY='fake-key'\nKHOTAN_ORG_ID='org-test'\n",
+        )
+        .unwrap();
+        let root = temp.join("devin-cli");
+        fs::create_dir_all(&root).unwrap();
+        crate::devin::tests::fixture_db(&root, &workspace);
+        let source = Source {
+            tool: "devin",
+            root,
+        };
+        let mut offsets = Offsets {
+            map: HashMap::new(),
+            path: temp.join("offsets.json"),
+        };
+        let workspaces = WorkspaceIndex::default();
+        let allow = ["customer".to_string()];
+
+        let first = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].route.is_some());
+        let seqs: Vec<_> = first[0].records.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![Some(2), Some(4), Some(5), Some(7)]);
+        assert_eq!(first[0].records[0].tool, "devin");
+        assert_eq!(first[0].records[0].project, "customer");
+        assert_eq!(first[0].records[0].session_id, "quiet-otter");
+        assert!(first[0].records[0].line.contains("\"run ls\""));
+        assert!(first[0].offset_key.ends_with("sessions.db#quiet-otter"));
+        offsets.commit(&first[0]);
+
+        let unchanged = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        assert!(unchanged.is_empty());
+
+        let skipped = collect_new(
+            &[source],
+            &Offsets {
+                map: HashMap::new(),
+                path: temp.join("other.json"),
+            },
+            &workspaces,
+            &["other".to_string()],
+        );
+        assert!(skipped[0].route.is_none());
+        assert!(skipped[0].advance_unrouted);
         let _ = fs::remove_dir_all(temp);
     }
 

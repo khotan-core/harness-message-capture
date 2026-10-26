@@ -1,7 +1,7 @@
 # khotan-observer
 
 Tiny macOS background agent that captures local AI coding-agent transcripts
-(Cursor, Claude Code, Codex) and ships redacted lines to the Khotan organization
+(Cursor, Claude Code, Codex, Devin CLI) and ships redacted lines to the Khotan organization
 pinned by each customer repository.
 
 Designed to feel barely there: a single ~2 MB Rust binary, event-driven file
@@ -66,6 +66,7 @@ khotan-observer docs      # what status and log lines mean
 khotan-observer stop
 khotan-observer uninstall
 khotan-observer clear-queue --yes  # permanently discard unsent records
+khotan-observer repair-hooks       # remove hooks that call the retired Bun recorder
 
 # Local proof sink (optional): receive into a directory, then inspect.
 khotan-observer receive --token qa-token
@@ -131,6 +132,25 @@ Only directories that already exist on the machine are watched:
 | Cursor      | `~/.cursor/projects/**/*.jsonl` |
 | Claude Code | `~/.claude/projects/**/*.jsonl` |
 | Codex       | `~/.codex/sessions/**/*.jsonl`  |
+| Devin CLI   | `~/.local/share/devin/cli/sessions.db` |
+
+Devin CLI keeps every session in one SQLite database. Its
+`transcripts/*.json` files exist only for sessions run with `--export`, so the
+observer reads the database instead, read-only, through the system
+`/usr/bin/sqlite3`. One record is one message on the session's main chain:
+a prompt, a reply, a tool call, or a tool result. System context and Devin's
+draft copies are left out, and a message Devin copies onto a resumed chain
+is sent once. The folder is polled every `poll_secs`, not watched, because a
+read touches the database's `-shm` file.
+
+The observer needs no agent hooks. The retired Bun recorder installed hooks
+in `~/.claude/settings.json` and `~/.cursor/hooks.json` that call
+`.../Khotan/Agent Message Capture/.../agent-message-capture`. Once that file
+is gone, Claude Code, Cursor, and Devin (which imports Claude hooks) warn on
+every tool call. The installer runs `khotan-observer repair-hooks` after it
+checks the new binary runs. That command removes only those dead entries,
+keeps every other hook and setting, and backs up each file it changes.
+`status` lists any that remain.
 
 Every newly appended JSONL line is redacted client-side (API keys, tokens,
 connection strings, common `password=` / `api_key=` assignments) before it is

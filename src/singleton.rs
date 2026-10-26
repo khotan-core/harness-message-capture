@@ -57,7 +57,15 @@ mod tests {
         let first = acquire_at(&path).unwrap();
         assert!(acquire_at(&path).is_err());
         drop(first);
-        assert!(acquire_at(&path).is_ok());
+        // A process another test spawns at this moment inherits a copy of the
+        // lock descriptor and keeps the lock until it execs.
+        let released = (0..50).any(|_| {
+            acquire_at(&path).is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(released);
         let _ = fs::remove_file(path);
     }
 }

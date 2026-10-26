@@ -70,6 +70,21 @@ expected="$(awk '{print $1}' "$tmp/$CHECKSUM_ASSET")"
 actual="$(shasum -a 256 "$tmp/$ASSET" | awk '{print $1}')"
 [[ "$expected" == "$actual" ]] || die "checksum mismatch (expected $expected, got $actual)"
 
+# Run the binary before anything on this machine changes. `if !` would reset
+# `$?` to 0, so capture the exit code directly.
+runs() {
+  local code=0
+  "$1" version >/dev/null 2>&1 || code=$?
+  if [[ $code -eq 137 ]]; then
+    die "$2 was killed on exec (code signature/inode issue)"
+  fi
+  [[ $code -eq 0 ]] || die "$2 did not run (exit $code)"
+}
+
+echo "==> Checking the downloaded binary runs"
+chmod 755 "$tmp/$ASSET"
+runs "$tmp/$ASSET" "downloaded binary"
+
 # --- upgrade safely ---------------------------------------------------------
 # If a previous version is running, it holds the binary's inode mapped. Writing
 # over it in place leaves the kernel's cached code hash out of sync with the
@@ -90,12 +105,14 @@ cp "$tmp/$ASSET" "$BIN_PATH"
 chmod 755 "$BIN_PATH"
 
 # Fail loudly here rather than leaving a binary that gets killed on exec.
-if ! "$BIN_PATH" status >/dev/null 2>&1; then
-  code=$?
-  if [[ $code -eq 137 ]]; then
-    die "installed binary was killed on exec (code signature/inode issue)"
-  fi
-  # Any other non-zero is fine: `status` exits non-zero when not yet configured.
+runs "$BIN_PATH" "installed binary"
+
+# The retired Bun recorder left hooks in Claude Code and Cursor that call an
+# executable which no longer exists. Remove only those, and only once the new
+# binary is known to run. A release older than this command lacks it.
+if "$BIN_PATH" help 2>&1 | grep -q 'repair-hooks'; then
+  echo "==> Removing dead recorder hooks"
+  "$BIN_PATH" repair-hooks
 fi
 
 # --- PATH guidance ---------------------------------------------------------

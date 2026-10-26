@@ -14,6 +14,7 @@ Deliveries print in green. Warnings print in orange. Errors print in red.
 
 Each record names its root chat as `thread_id` and marks `agent_role` as
 `root` or `subagent`. `seq` is the byte offset of that line in the source file.
+For Devin, `seq` is the message's `node_id` in `sessions.db`.
 
 Default `run` and `run-once` print only repositories on the allow list.
 Their captures, uploads, and failures still print. Skip lines for other
@@ -22,7 +23,7 @@ folders stay off. To print every skip line, run `khotan-observer run --all-logs`
 ## Activity lines
 
 Each workspace prints on its own line. The name in parentheses is the
-transcript source: `cursor`, `claude`, or `codex`. Counts on that line
+transcript source: `cursor`, `claude`, `codex`, or `devin`. Counts on that line
 belong to that folder and source only.
 
 `usi (cursor)   skipped 432   queued 200   (Repo is real, but not on the allow list)`
@@ -48,9 +49,17 @@ The endpoint did not accept those 188 lines. They stay on disk.
 
 ## Startup warns (orange)
 
-`No Cursor, Claude, or Codex folders`
+`No Cursor, Claude, Codex, or Devin folders`
 
 None of the transcript roots exist on this machine.
+
+## Status lines
+
+`dead hooks   : run khotan-observer repair-hooks`
+
+An agent settings file still has hooks that call the retired Bun recorder,
+whose executable is gone. Each one fails and makes the agent warn around tool
+calls. `khotan-observer repair-hooks` removes only those entries.
 
 ## Startup alerts (red)
 
