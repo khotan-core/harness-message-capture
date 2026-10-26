@@ -557,6 +557,11 @@ fn watch(args: &[String]) -> Result<()> {
         log::warn("No Cursor, Claude, Codex, or Devin folders");
     }
     update::warn_if_stale();
+    // `update` restarts the LaunchAgent itself. A foreground run restarts here.
+    let mut running = std::env::var_os(agent::BACKGROUND_MODE_ENV)
+        .is_none()
+        .then(update::RunningBinary::current)
+        .flatten();
 
     // Catch up on anything appended while we were stopped.
     report(
@@ -598,6 +603,17 @@ fn watch(args: &[String]) -> Result<()> {
         if last_output.elapsed() >= IDLE_HEARTBEAT {
             log::idle(offsets.len(), spool.pending());
             last_output = std::time::Instant::now();
+        }
+        if running
+            .as_ref()
+            .is_some_and(update::RunningBinary::replaced)
+        {
+            log::warn("Updated binary installed · restarting");
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if let Some(binary) = running.take() {
+                let error = binary.restart(&args);
+                log::warn(&format!("Restart failed, still on this build · {error:#}"));
+            }
         }
     }
     Ok(())

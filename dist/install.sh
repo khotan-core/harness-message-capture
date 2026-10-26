@@ -100,9 +100,11 @@ fi
 
 echo "==> Installing to $BIN_PATH"
 mkdir -p "$BIN_DIR"
-rm -f "$BIN_PATH"                      # new inode, never overwrite in place
-cp "$tmp/$ASSET" "$BIN_PATH"
-chmod 755 "$BIN_PATH"
+# New inode, never overwrite in place. The rename is atomic, so a running
+# foreground observer never sees a half-copied file before it restarts.
+cp "$tmp/$ASSET" "$BIN_PATH.new"
+chmod 755 "$BIN_PATH.new"
+mv -f "$BIN_PATH.new" "$BIN_PATH"
 
 # Fail loudly here rather than leaving a binary that gets killed on exec.
 runs "$BIN_PATH" "installed binary"

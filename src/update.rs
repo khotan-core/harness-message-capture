@@ -306,10 +306,12 @@ fn replace_install(dest: &Path, src: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    // New inode. Overwriting in place makes later execs die with SIGKILL.
-    let _ = fs::remove_file(dest);
-    fs::copy(src, dest).with_context(|| format!("install {}", dest.display()))?;
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+    // New inode. Overwriting in place makes later execs die with SIGKILL. The
+    // rename is atomic, so a running observer never sees a half-copied file.
+    let staged = dest.with_extension("new");
+    fs::copy(src, &staged).with_context(|| format!("stage {}", staged.display()))?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&staged, dest).with_context(|| format!("install {}", dest.display()))?;
     let _ = Command::new(dest).args(["docs", "--write"]).status();
     if manage_agent {
         println!("restarting background observer");
@@ -326,6 +328,46 @@ fn replace_install(dest: &Path, src: &Path) -> Result<()> {
 
 pub fn print_version() {
     println!("v{}", env!("CARGO_PKG_VERSION"));
+}
+
+/// The running binary's file identity. `update` and the installer put a new
+/// build on a new inode, so a different inode at the same path means a foreground
+/// `run` is stale and can restart itself.
+pub struct RunningBinary {
+    path: PathBuf,
+    ino: u64,
+}
+
+impl RunningBinary {
+    pub fn current() -> Option<RunningBinary> {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::current_exe().ok()?;
+        let ino = fs::metadata(&path).ok()?.ino();
+        Some(RunningBinary { path, ino })
+    }
+
+    /// A newer file sits at this path and answers `version`.
+    pub fn replaced(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let moved = fs::metadata(&self.path)
+            .map(|meta| meta.is_file() && meta.ino() != self.ino)
+            .unwrap_or(false);
+        moved
+            && Command::new(&self.path)
+                .arg("version")
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false)
+    }
+
+    /// Replace this process with the new binary, with the same arguments and
+    /// terminal. The observer lock closes on exec, so the new process takes it.
+    /// Returns only if the exec failed.
+    pub fn restart(&self, args: &[String]) -> anyhow::Error {
+        use std::os::unix::process::CommandExt;
+        let error = Command::new(&self.path).args(args).exec();
+        anyhow::Error::new(error).context("restart into the updated observer")
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +510,31 @@ mod tests {
             bail!("checksum mismatch (expected {expected}, got {actual})");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_foreground_run_sees_a_replaced_binary_only_when_it_runs() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("hmc-running-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("khotan-observer");
+        let write = |body: &str| {
+            let staged = bin.with_extension("new");
+            fs::write(&staged, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&staged, &bin).unwrap();
+        };
+        write("echo v0.0.1");
+        let running = RunningBinary {
+            path: bin.clone(),
+            ino: fs::metadata(&bin).unwrap().ino(),
+        };
+        assert!(!running.replaced());
+        write("exit 1");
+        assert!(!running.replaced(), "a build that cannot run is not taken");
+        write("echo v0.0.2");
+        assert!(running.replaced());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
