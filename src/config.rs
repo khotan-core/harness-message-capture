@@ -1,3 +1,4 @@
+use crate::throttle::ThrottleProfile;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -21,6 +22,12 @@ pub struct Config {
     /// Max records per upload batch. Preset. Not a user-facing setting.
     #[serde(default = "default_batch")]
     pub batch: usize,
+    /// Persisted operator control. A paused LaunchAgent stays loaded but idle.
+    #[serde(default)]
+    pub paused: bool,
+    /// Named resource budget shared by foreground and background runs.
+    #[serde(default)]
+    pub throttle: ThrottleProfile,
     /// Roots searched for customer repositories and worktrees.
     #[serde(default = "default_search_roots")]
     pub search_roots: Vec<PathBuf>,
@@ -61,6 +68,18 @@ pub fn default_search_roots() -> Vec<PathBuf> {
     .collect()
 }
 
+/// Search roots are installation presets, not a user-managed allow list. Keep
+/// roots from older configs and add any preset directories that now exist.
+fn preset_search_roots(stored: Vec<PathBuf>, presets: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut roots = stored;
+    for root in presets {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 impl Config {
     pub fn load() -> Result<Config> {
         let path = config_path();
@@ -70,6 +89,7 @@ impl Config {
             .read_to_string(&mut s)?;
         let mut cfg: Config = toml::from_str(&s).context("config.toml is malformed")?;
         cfg.batch = preset_batch(cfg.batch);
+        cfg.search_roots = preset_search_roots(cfg.search_roots, default_search_roots());
         Ok(cfg)
     }
 
@@ -78,7 +98,12 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, self.render())?;
+        let staged = path.with_extension("toml.new");
+        fs::write(&staged, self.render())?;
+        if let Ok(metadata) = fs::metadata(&path) {
+            fs::set_permissions(&staged, metadata.permissions())?;
+        }
+        fs::rename(&staged, &path)?;
         Ok(())
     }
 
@@ -92,6 +117,14 @@ impl Config {
         out.push_str(&format!("device_id = {}\n", toml_quote(&self.device_id)));
         out.push_str(&format!("poll_secs = {}\n", self.poll_secs));
         out.push_str(&format!("batch = {}\n\n", self.batch));
+        out.push_str(
+            "# Runtime controls. Change them with pause/resume/throttle or the dashboard.\n",
+        );
+        out.push_str(&format!("paused = {}\n", self.paused));
+        out.push_str(&format!(
+            "throttle = {}\n\n",
+            toml_quote(&self.throttle.to_string())
+        ));
         out.push_str("search_roots = [\n");
         for root in &self.search_roots {
             out.push_str(&format!("    {},\n", toml_quote(&root.to_string_lossy())));
@@ -115,6 +148,8 @@ impl Config {
             device_id,
             poll_secs: default_poll_secs(),
             batch: default_batch(),
+            paused: false,
+            throttle: ThrottleProfile::default(),
             search_roots: default_search_roots(),
             allow_repos: Vec::new(),
         }
@@ -174,6 +209,8 @@ batch = 20
         .unwrap();
         assert_eq!(cfg.endpoint.as_deref(), Some("http://old.example/ingest"));
         assert_eq!(cfg.token.as_deref(), Some("old-secret"));
+        assert!(!cfg.paused);
+        assert_eq!(cfg.throttle, ThrottleProfile::Gentle);
 
         let saved = toml::to_string(&cfg).unwrap();
         assert!(!saved.contains("old.example"));
@@ -188,6 +225,23 @@ batch = 20
     }
 
     #[test]
+    fn newly_available_preset_search_roots_extend_existing_configs() {
+        let existing = vec![PathBuf::from("/tmp/projects")];
+        let presets = vec![
+            PathBuf::from("/tmp/projects"),
+            PathBuf::from("/tmp/conductor/workspaces"),
+        ];
+
+        assert_eq!(
+            preset_search_roots(existing, presets),
+            vec![
+                PathBuf::from("/tmp/projects"),
+                PathBuf::from("/tmp/conductor/workspaces"),
+            ]
+        );
+    }
+
+    #[test]
     fn render_round_trips_and_documents_the_allow_list() {
         let cfg = Config {
             endpoint: None,
@@ -195,6 +249,8 @@ batch = 20
             device_id: "abc".into(),
             poll_secs: 45,
             batch: 200,
+            paused: true,
+            throttle: ThrottleProfile::Balanced,
             search_roots: vec![PathBuf::from("/tmp/work")],
             allow_repos: vec!["podium".into(), "chief".into()],
         };
@@ -205,5 +261,7 @@ batch = 20
         assert_eq!(parsed.device_id, "abc");
         assert_eq!(parsed.allow_repos, vec!["podium", "chief"]);
         assert_eq!(parsed.search_roots, vec![PathBuf::from("/tmp/work")]);
+        assert!(parsed.paused);
+        assert_eq!(parsed.throttle, ThrottleProfile::Balanced);
     }
 }

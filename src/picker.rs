@@ -365,12 +365,12 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
 
 /// Restores the terminal when the picker returns. `panic = "abort"` skips this
 /// on a panic, so the draw loop keeps no fallible work beyond terminal writes.
-struct RawMode {
+pub(crate) struct RawMode {
     saved: libc::termios,
 }
 
 impl RawMode {
-    fn enable() -> Result<RawMode> {
+    pub(crate) fn enable() -> Result<RawMode> {
         unsafe {
             let mut saved: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {

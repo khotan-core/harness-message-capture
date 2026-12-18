@@ -41,8 +41,8 @@ and start it again.
 ## Choose repositories and run
 
 The installer writes `~/.config/harness-message-capture/config.toml` with
-preset poll and batch values. The only setting you choose is which
-repositories may upload. A log glossary ships in the binary. Run
+laptop-friendly runtime defaults. Choose which repositories may upload and,
+when needed, select a resource profile. A log glossary ships in the binary. Run
 `khotan-observer docs`, or open `~/.local/share/khotan-observer/help.md`.
 
 ```bash
@@ -63,6 +63,10 @@ khotan-observer run --all-logs   # include skip lines for other repos
 
 # Or run as a persistent background LaunchAgent:
 khotan-observer start
+khotan-observer control   # animated dashboard, controls, and workspace editor
+khotan-observer pause     # stay loaded, but do no capture or upload work
+khotan-observer resume    # clear pause and start the LaunchAgent if needed
+khotan-observer throttle gentle   # gentle (default), balanced, or fast
 khotan-observer logs      # follow background activity
 khotan-observer status
 khotan-observer docs      # what status and log lines mean
@@ -85,6 +89,47 @@ or crashes.
 
 `clear-queue --yes` only discards records waiting in the local delivery queue.
 It does not delete the original AI-tool transcripts or reset their offsets.
+
+## Background control and throttling
+
+Use `khotan-observer control` for the normal always-on workflow. It is a branded,
+animated terminal dashboard that shows whether the service is active, paused,
+or stopped; the selected throttle; the latest observer activity; tracked
+transcript totals; records waiting to upload; and the included customer
+workspaces. An empty delivery queue is shown as **caught up**: capture and
+upload normally happen in the same pass, so zero is the healthy steady state.
+Its keys are:
+
+| Key | Action |
+| --- | --- |
+| `p` | Pause or resume capture and upload |
+| `r` | Resume and start the background observer if it is stopped |
+| `s` | Stop and unload the LaunchAgent |
+| `e` | Edit included Khotan-identified workspaces |
+| `1` | Use `gentle` |
+| `2` | Use `balanced` |
+| `3` | Use `fast` |
+| `q` | Close only the dashboard; the observer keeps its current state |
+
+Pause and stop preserve source offsets and every queued record. Paused state
+also survives a restart, so a LaunchAgent cannot unexpectedly resume a large
+backlog. The same controls are scriptable with `pause`, `resume`, `stop`, and
+`throttle <profile>`.
+
+The workspace editor is the same validated checkbox picker used by
+`khotan-observer configure`. It lists repositories with a usable
+`env.khotan.local`, keeps the current selections checked, and atomically applies
+changes to a running observer. Press Escape to cancel without changing the
+allowlist.
+
+| Profile | Intended use | Scan/read behavior | Upload behavior |
+| --- | --- | --- | --- |
+| `gentle` | Everyday laptop use; default | At most once a minute, 256 KiB per file | One customer at a time, 256 KiB requests, 10-second drain |
+| `balanced` | Moderate catch-up | At most every 15 seconds, 1 MiB per file | Two customers at a time, 512 KiB requests, 30-second drain |
+| `fast` | Deliberate backfill while idle | Event-driven, 4 MiB per file | All customers, 900 KiB requests, two-minute drain |
+
+Changing profiles never drops or rewinds work. A constrained profile simply
+continues the same durable backlog over more passes.
 
 Running in the foreground shows what it's doing:
 

@@ -11,9 +11,8 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Cap the bytes read from a single file per scan pass so one enormous append
-/// can't spike memory. Anything beyond is picked up on the next pass.
-const MAX_READ_PER_FILE: u64 = 4 * 1024 * 1024;
+#[cfg(test)]
+const TEST_MAX_READ_PER_FILE: u64 = 4 * 1024 * 1024;
 
 /// Persistent per-file byte offsets so restarts resume instead of re-sending.
 pub struct Offsets {
@@ -95,11 +94,28 @@ pub struct CapturedFile {
 /// Read newly-appended complete lines without mutating offsets. The caller
 /// commits each returned offset only after the records are durably queued, or
 /// intentionally when the workspace has no valid customer destination.
+#[cfg(test)]
 pub fn collect_new(
     sources: &[Source],
     offsets: &Offsets,
     workspaces: &WorkspaceIndex,
     allow_repos: &[String],
+) -> Vec<CapturedFile> {
+    collect_new_bounded(
+        sources,
+        offsets,
+        workspaces,
+        allow_repos,
+        TEST_MAX_READ_PER_FILE,
+    )
+}
+
+pub fn collect_new_bounded(
+    sources: &[Source],
+    offsets: &Offsets,
+    workspaces: &WorkspaceIndex,
+    allow_repos: &[String],
+    max_read_per_file: u64,
 ) -> Vec<CapturedFile> {
     let mut captured = Vec::new();
     for src in sources {
@@ -108,7 +124,14 @@ pub fn collect_new(
                 captured.extend(read_devin_db(src, &file, offsets, allow_repos));
                 continue;
             }
-            match read_file(src, &file, offsets, workspaces, allow_repos) {
+            match read_file(
+                src,
+                &file,
+                offsets,
+                workspaces,
+                allow_repos,
+                max_read_per_file,
+            ) {
                 Ok(Some(result)) => captured.push(result),
                 Ok(None) | Err(_) => continue,
             }
@@ -268,6 +291,7 @@ fn read_file(
     offsets: &Offsets,
     workspaces: &WorkspaceIndex,
     allow_repos: &[String],
+    max_read_per_file: u64,
 ) -> Result<Option<CapturedFile>> {
     let key = file.to_string_lossy().to_string();
     let meta = fs::metadata(file).with_context(|| format!("stat {}", file.display()))?;
@@ -285,7 +309,7 @@ fn read_file(
     let mut f = fs::File::open(file)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::new();
-    f.take(MAX_READ_PER_FILE).read_to_end(&mut buf)?;
+    f.take(max_read_per_file).read_to_end(&mut buf)?;
 
     // Only advance past the last complete (newline-terminated) line.
     let last_nl = match buf.iter().rposition(|&b| b == b'\n') {
@@ -698,7 +722,8 @@ mod tests {
             .join("session.jsonl");
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let first = "{\"role\":\"user\"}\n";
-        fs::write(&transcript, first).unwrap();
+        let second = "{\"role\":\"assistant\"}\n";
+        fs::write(&transcript, format!("{first}{second}")).unwrap();
 
         let mut offsets = Offsets {
             map: HashMap::new(),
@@ -709,11 +734,12 @@ mod tests {
             root: source_root.clone(),
         };
         let workspaces = WorkspaceIndex::from_candidates(vec![workspace]);
-        let first_pass = collect_new(
+        let first_pass = collect_new_bounded(
             std::slice::from_ref(&source),
             &offsets,
             &workspaces,
             &["customer".into()],
+            second.len() as u64,
         );
         assert_eq!(first_pass.len(), 1);
         assert_eq!(first_pass[0].records.len(), 1);
@@ -726,9 +752,13 @@ mod tests {
         assert_eq!(first_pass[0].records[0].agent_role.as_deref(), Some("root"));
 
         offsets.set(first_pass[0].offset_key.clone(), first_pass[0].next_offset);
-        let second = "{\"role\":\"assistant\"}\n";
-        fs::write(&transcript, format!("{first}{second}")).unwrap();
-        let second_pass = collect_new(&[source], &offsets, &workspaces, &["customer".into()]);
+        let second_pass = collect_new_bounded(
+            &[source],
+            &offsets,
+            &workspaces,
+            &["customer".into()],
+            second.len() as u64,
+        );
         assert_eq!(second_pass.len(), 1);
         assert_eq!(second_pass[0].records.len(), 1);
         assert_eq!(second_pass[0].records[0].seq, Some(first.len() as u64));

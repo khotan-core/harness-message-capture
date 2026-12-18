@@ -55,6 +55,17 @@ None of the transcript roots exist on this machine.
 
 ## Status lines
 
+`mode     : paused`
+
+The LaunchAgent may still be loaded, but it does not scan, advance offsets, or
+upload until `khotan-observer resume` clears the persisted pause.
+
+`throttle : gentle`
+
+The current resource profile. `gentle` is the everyday default; `balanced`
+does more catch-up work; `fast` is for an intentional backfill while the
+machine is otherwise idle.
+
 `dead hooks   : run khotan-observer repair-hooks`
 
 An agent settings file still has hooks that call the retired Bun recorder,
@@ -134,7 +145,21 @@ through instead.
 ```
 khotan-observer configure
 khotan-observer start
+khotan-observer control
+khotan-observer pause
+khotan-observer resume
+khotan-observer throttle gentle
 khotan-observer update
 khotan-observer docs
 khotan-observer status
 ```
+
+The control dashboard uses `p` to pause/resume, `r` to resume/start, `s` to
+stop, `e` to edit included Khotan-identified workspaces, `1`/`2`/`3` for
+gentle/balanced/fast, and `q` to close only the dashboard. Pause and stop keep
+all offsets and queued records. The workspace editor uses the same validated
+checkbox list as `configure`; Escape cancels without changing the allowlist.
+
+The delivery count is records waiting to upload, not a lifetime capture total.
+The observer usually captures and uploads in the same pass, so `caught up` and
+zero waiting records mean the durable delivery queue is empty and healthy.

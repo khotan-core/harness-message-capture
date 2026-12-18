@@ -1,5 +1,6 @@
 use crate::config::home;
 use anyhow::{Context, Result};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -186,6 +187,18 @@ pub fn is_loaded() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether this process was launched by the observer LaunchAgent.
+///
+/// A background `run` must not unload the agent that started it. Foreground
+/// runs still take over from a loaded agent before acquiring the singleton.
+pub fn launched_in_background() -> bool {
+    background_mode(std::env::var_os(BACKGROUND_MODE_ENV).as_deref())
+}
+
+fn background_mode(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new(BACKGROUND_MODE))
+}
+
 pub fn log_file() -> PathBuf {
     log_path()
 }
@@ -200,5 +213,12 @@ mod tests {
         assert!(body.contains("KHOTAN_OBSERVER_MODE"));
         assert!(body.contains("<string>background</string>"));
         assert!(body.contains("/tmp/khotan-observer"));
+    }
+
+    #[test]
+    fn only_the_launch_agent_marker_selects_background_mode() {
+        assert!(background_mode(Some(OsStr::new("background"))));
+        assert!(!background_mode(None));
+        assert!(!background_mode(Some(OsStr::new("foreground"))));
     }
 }

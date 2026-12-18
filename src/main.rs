@@ -1,6 +1,8 @@
 mod agent;
 mod capture;
 mod config;
+mod control;
+mod dashboard;
 mod destination;
 mod devin;
 mod docs;
@@ -15,6 +17,7 @@ mod singleton;
 mod sources;
 mod spool;
 mod store;
+mod throttle;
 mod update;
 mod uploader;
 mod workspace;
@@ -44,6 +47,10 @@ fn run() -> Result<()> {
         "run" => watch(&args[2..]),
         "start" => agent::start(),
         "stop" => agent::stop(),
+        "pause" => control::pause(),
+        "resume" => control::resume(),
+        "throttle" => control::set_throttle(&args[2..]),
+        "control" => dashboard::run(),
         "uninstall" => agent::uninstall(),
         "logs" => agent::logs(!args.iter().any(|a| a == "--no-follow")),
         "run-once" => run_once(&args[2..]),
@@ -78,6 +85,10 @@ fn print_help() {
            khotan-observer run --all-logs   Same, and print skip lines for other repos\n\
            khotan-observer start        Install & start the background LaunchAgent\n\
            khotan-observer stop         Stop the background LaunchAgent\n\
+           khotan-observer pause        Pause capture and upload without unloading\n\
+           khotan-observer resume       Resume and start the background observer if needed\n\
+           khotan-observer throttle <gentle|balanced|fast>  Set resource limits\n\
+           khotan-observer control      Open the animated dashboard and workspace editor\n\
            khotan-observer logs         Follow the background log\n\
            khotan-observer update       Replace ~/.local/bin/khotan-observer with the latest GitHub Release\n\
            khotan-observer uninstall    Stop & remove the LaunchAgent\n\
@@ -395,6 +406,11 @@ fn status() -> Result<()> {
     println!("device_id: {}", cfg.device_id);
     println!("poll_secs: {}", cfg.poll_secs);
     println!("batch    : {}", cfg.batch);
+    println!(
+        "mode     : {}",
+        if cfg.paused { "paused" } else { "active" }
+    );
+    println!("throttle : {}", cfg.throttle);
     let running = agent::is_loaded();
     println!(
         "background: {}",
@@ -491,6 +507,10 @@ fn run_once(args: &[String]) -> Result<()> {
     let parsed = parse_run_args(args)?;
     let _lock = singleton::acquire()?;
     let cfg = Config::load()?;
+    if cfg.paused {
+        println!("observer is paused; run `khotan-observer resume` first");
+        return Ok(());
+    }
     let srcs = sources::discover();
     let mut offsets = Offsets::load();
     let spool = Spool::open();
@@ -526,7 +546,12 @@ fn acquire_foreground_lock() -> Result<singleton::ObserverLock> {
 
 fn watch(args: &[String]) -> Result<()> {
     let parsed = parse_run_args(args)?;
-    let _lock = acquire_foreground_lock()?;
+    let background = agent::launched_in_background();
+    let _lock = if background {
+        singleton::acquire()?
+    } else {
+        acquire_foreground_lock()?
+    };
     let started = std::time::Instant::now();
     let mut cfg = Config::load()?;
     let srcs = sources::discover();
@@ -543,6 +568,8 @@ fn watch(args: &[String]) -> Result<()> {
         // Best-effort: a missing/again-permissioned dir shouldn't kill the daemon.
         let _ = watcher.watch(&s.root, RecursiveMode::Recursive);
     }
+    let config_dir = config::config_dir();
+    let _ = watcher.watch(&config_dir, RecursiveMode::NonRecursive);
 
     let tools: Vec<&str> = srcs.iter().map(|s| s.tool).collect();
     let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
@@ -558,47 +585,65 @@ fn watch(args: &[String]) -> Result<()> {
     }
     update::warn_if_stale();
     // `update` restarts the LaunchAgent itself. A foreground run restarts here.
-    let mut running = std::env::var_os(agent::BACKGROUND_MODE_ENV)
-        .is_none()
-        .then(update::RunningBinary::current)
-        .flatten();
+    let mut running = (!background).then(update::RunningBinary::current).flatten();
 
-    // Catch up on anything appended while we were stopped.
-    report(
-        scan_and_ship(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs),
-        &cfg.allow_repos,
-        parsed.all_logs,
-    );
+    // Catch up on anything appended while we were stopped, unless the persisted
+    // control state says this process must remain idle.
+    let mut last_scan = None;
+    if !cfg.paused {
+        scan_and_report(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs);
+        last_scan = Some(std::time::Instant::now());
+    } else {
+        log::warn("Paused · run `khotan-observer resume` or open `control`");
+    }
 
     let mut last_output = std::time::Instant::now();
     loop {
+        let was_paused = cfg.paused;
         if let Ok(next) = Config::load() {
             cfg = next;
         }
-        match rx.recv_timeout(Duration::from_secs(cfg.poll_secs)) {
-            Ok(_evt) => {
+        let resumed = was_paused && !cfg.paused;
+        let runtime = cfg.throttle.budget();
+        let scan_period = Duration::from_secs(cfg.poll_secs).max(runtime.min_scan_interval);
+        let elapsed = last_scan.map(|scan| scan.elapsed()).unwrap_or(scan_period);
+        let wait = if resumed {
+            Duration::from_millis(1)
+        } else if cfg.paused {
+            Duration::from_secs(1)
+        } else {
+            scan_period
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1))
+        };
+        let should_scan = match rx.recv_timeout(wait) {
+            Ok(event) => {
+                let config_only = event.as_ref().map(event_is_config).unwrap_or(false);
+                if config_only {
+                    continue;
+                }
                 // Debounce a burst of writes, then coalesce into one scan.
                 std::thread::sleep(Duration::from_millis(300));
                 while rx.try_recv().is_ok() {}
-                if report(
-                    scan_and_ship(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs),
-                    &cfg.allow_repos,
-                    parsed.all_logs,
-                ) {
-                    last_output = std::time::Instant::now();
+                if let Ok(next) = Config::load() {
+                    cfg = next;
                 }
+                !cfg.paused
+                    && last_scan
+                        .map(|scan| scan.elapsed() >= cfg.throttle.budget().min_scan_interval)
+                        .unwrap_or(true)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Fallback pass: covers missed events and retries the spool.
-                if report(
-                    scan_and_ship(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs),
-                    &cfg.allow_repos,
-                    parsed.all_logs,
-                ) {
-                    last_output = std::time::Instant::now();
-                }
+                !cfg.paused
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if should_scan {
+            if scan_and_report(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs) {
+                last_output = std::time::Instant::now();
+            }
+            last_scan = Some(std::time::Instant::now());
         }
         if last_output.elapsed() >= IDLE_HEARTBEAT {
             log::idle(offsets.len(), spool.pending());
@@ -617,6 +662,25 @@ fn watch(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn event_is_config(event: &notify::Event) -> bool {
+    let dir = config::config_dir();
+    event.paths.iter().any(|path| path.parent() == Some(&dir))
+}
+
+fn scan_and_report(
+    cfg: &Config,
+    srcs: &[sources::Source],
+    offsets: &mut Offsets,
+    spool: &Spool,
+    all_logs: bool,
+) -> bool {
+    report(
+        scan_and_ship(cfg, srcs, offsets, spool, all_logs),
+        &cfg.allow_repos,
+        all_logs,
+    )
 }
 
 /// Outcome of one capture + upload pass.
@@ -703,7 +767,13 @@ fn scan_and_ship(
     }
 
     let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
-    let files = capture::collect_new(srcs, offsets, &workspaces, &cfg.allow_repos);
+    let files = capture::collect_new_bounded(
+        srcs,
+        offsets,
+        &workspaces,
+        &cfg.allow_repos,
+        cfg.throttle.budget().max_read_per_file,
+    );
     let mut repos: BTreeMap<(String, Option<String>), log::Activity> = BTreeMap::new();
     let mut offsets_changed = false;
     for file in files {
@@ -784,19 +854,9 @@ struct DrainResult {
     means: Option<(log::Tone, String)>,
 }
 
-/// Bytes of JSON one request may carry. An ingest endpoint commonly refuses a
-/// body over 1 MiB, and 400 captured lines average just past that edge. The
-/// byte ceiling, not the record count, is what a batch has to respect.
-const PAYLOAD_BUDGET: usize = 900 * 1024;
-
 /// Smallest budget a size refusal may drive a route down to. Below this it is
 /// the front record, not the batch, that the server will not take.
 const MIN_PAYLOAD_BUDGET: usize = 32 * 1024;
-
-/// How long one drain may run before the pass returns to capturing. Long enough
-/// for every route to take many turns, short enough that new lines on disk do
-/// not sit unread.
-const DRAIN_BUDGET: Duration = Duration::from_secs(120);
 
 /// One customer's place in the round robin.
 struct Lane {
@@ -822,7 +882,8 @@ enum Turn {
 /// budget runs out. Draining one route to the bottom before starting the next
 /// starved every customer whose label sorted later.
 fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainResult> {
-    let deadline = std::time::Instant::now() + DRAIN_BUDGET;
+    let runtime = cfg.throttle.budget();
+    let deadline = std::time::Instant::now() + runtime.drain_duration;
     // Live destinations on the machine, used to re-point a queue whose pinned
     // file died at a sibling checkout carrying the same key.
     let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
@@ -833,7 +894,7 @@ fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainR
         .filter(|queued| destination::route_allowed(&queued.route, &cfg.allow_repos))
         .map(|queued| Lane {
             route: queued.route,
-            budget: PAYLOAD_BUDGET,
+            budget: runtime.payload_bytes,
             delivered: BTreeMap::new(),
             means: None,
         })
@@ -842,23 +903,9 @@ fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainR
     let mut done: Vec<Lane> = Vec::new();
     let mut cycle = 0usize;
     while !lanes.is_empty() && std::time::Instant::now() < deadline {
-        // One batch per route, all routes at once.
-        let candidates = &candidates;
-        let turns: Vec<Turn> = std::thread::scope(|scope| {
-            let handles: Vec<_> = lanes
-                .iter()
-                .map(|lane| scope.spawn(move || one_batch(cfg, spool, candidates, lane)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or(Turn::Stop(
-                        log::Tone::Error,
-                        "An upload thread died".to_string(),
-                    ))
-                })
-                .collect()
-        });
+        // One batch per route. Constrained profiles process small groups at a
+        // time, but every lane still gets a turn before the next cycle.
+        let turns = route_turns(cfg, spool, &candidates, &lanes, runtime);
 
         let mut progress: Vec<log::Activity> = Vec::new();
         let mut active: Vec<Lane> = Vec::new();
@@ -880,7 +927,7 @@ fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainR
                 Turn::Empty => keep = false,
                 Turn::Smaller => lane.budget = (lane.budget / 2).max(MIN_PAYLOAD_BUDGET),
                 Turn::Parked(reason) => {
-                    lane.budget = PAYLOAD_BUDGET;
+                    lane.budget = runtime.payload_bytes;
                     lane.means = Some((log::Tone::Warning, reason));
                 }
                 Turn::Stop(tone, reason) => {
@@ -899,6 +946,9 @@ fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainR
         }
         lanes = active;
         cycle += 1;
+        if !lanes.is_empty() && !runtime.inter_group_delay.is_zero() {
+            std::thread::sleep(runtime.inter_group_delay);
+        }
     }
     done.extend(lanes);
 
@@ -914,6 +964,41 @@ fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainR
             )
         })
         .collect()
+}
+
+fn route_turns(
+    cfg: &Config,
+    spool: &Spool,
+    candidates: &[destination::RouteRef],
+    lanes: &[Lane],
+    runtime: throttle::RuntimeBudget,
+) -> Vec<Turn> {
+    let concurrency = runtime.max_concurrent_routes.max(1).min(lanes.len().max(1));
+    let chunks = lanes.chunks(concurrency);
+    let chunk_count = chunks.len();
+    let mut turns = Vec::with_capacity(lanes.len());
+    for (index, chunk) in chunks.enumerate() {
+        let mut group = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|lane| scope.spawn(move || one_batch(cfg, spool, candidates, lane)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or(Turn::Stop(
+                        log::Tone::Error,
+                        "An upload thread died".to_string(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        });
+        turns.append(&mut group);
+        if index + 1 < chunk_count && !runtime.inter_group_delay.is_zero() {
+            std::thread::sleep(runtime.inter_group_delay);
+        }
+    }
+    turns
 }
 
 /// The key for a queue, and the path to record if the pinned file was replaced.
@@ -1355,6 +1440,8 @@ mod tests {
             device_id: "device".into(),
             poll_secs: 45,
             batch: 2,
+            paused: false,
+            throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["aaa-sorts-first".into(), "zzz-sorts-last".into()],
         };
@@ -1406,6 +1493,8 @@ mod tests {
             device_id: "device".into(),
             poll_secs: 45,
             batch: 200,
+            paused: false,
+            throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["pin-me".into()],
         };
@@ -1439,6 +1528,8 @@ mod tests {
             device_id: "device".into(),
             poll_secs: 45,
             batch: 200,
+            paused: false,
+            throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["declared-mismatch".into()],
         };
@@ -1472,6 +1563,8 @@ mod tests {
             device_id: "device".into(),
             poll_secs: 45,
             batch: 200,
+            paused: false,
+            throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["pinned".into()],
         };
@@ -1527,6 +1620,8 @@ mod tests {
             device_id: "device".into(),
             poll_secs: 45,
             batch: 200,
+            paused: false,
+            throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["acme-dead".into(), "acme-live".into()],
         };

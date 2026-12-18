@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,20 @@ impl WorkspaceIndex {
     ) -> Result<Option<PathBuf>, &'static str> {
         if matches!(tool, "claude" | "codex") {
             if let Some(cwd) = transcript_cwd(transcript) {
+                if let Some(repo_name) = worktree_repo_name(&cwd) {
+                    let mut matches = self
+                        .candidates
+                        .iter()
+                        .filter(|candidate| candidate.file_name() == Some(repo_name));
+                    if let Some(first) = matches.next().cloned() {
+                        if matches.next().is_some() {
+                            return Err(
+                                "worktree repository name matched multiple local directories",
+                            );
+                        }
+                        return Ok(Some(first));
+                    }
+                }
                 return Ok(Some(cwd));
             }
         }
@@ -75,6 +90,25 @@ impl WorkspaceIndex {
         }
         Ok(Some(first))
     }
+}
+
+/// Repository group from known worktree layouts. The group survives after an
+/// individual workspace is archived, so historical transcripts can still
+/// route through the primary checkout.
+fn worktree_repo_name(path: &Path) -> Option<&OsStr> {
+    let components: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    components
+        .windows(3)
+        .find_map(|parts| {
+            ((parts[0] == OsStr::new("conductor") && parts[1] == OsStr::new("workspaces"))
+                || (parts[0] == OsStr::new(".cursor") && parts[1] == OsStr::new("worktrees")))
+            .then_some(parts[2])
+        })
+        .or_else(|| {
+            components
+                .windows(2)
+                .find_map(|parts| (parts[0] == OsStr::new(".worktrees")).then_some(parts[1]))
+        })
 }
 
 fn scan_candidates(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
@@ -262,6 +296,40 @@ mod tests {
             WorkspaceIndex::default().resolve("codex", &transcript, &dir),
             Some(PathBuf::from("/tmp/customer"))
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archived_conductor_workspace_resolves_through_the_primary_repo() {
+        let dir = temp_dir("conductor-archive");
+        let transcript = dir.join("session.jsonl");
+        fs::write(
+            &transcript,
+            "{\"cwd\":\"/Users/a/conductor/workspaces/flowstate-logistics/archived-city\"}\n",
+        )
+        .unwrap();
+        let primary = PathBuf::from("/Users/a/Projects/flowstate-logistics");
+        let index = WorkspaceIndex::from_candidates(vec![primary.clone()]);
+
+        assert_eq!(index.resolve("claude", &transcript, &dir), Some(primary));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn archived_hidden_worktree_resolves_through_the_primary_repo() {
+        let dir = temp_dir("hidden-worktree-archive");
+        let transcript = dir.join("session.jsonl");
+        fs::write(
+            &transcript,
+            "{\"cwd\":\"/Users/a/Projects/.worktrees/green-endeavour/archived-branch\"}\n",
+        )
+        .unwrap();
+        let primary = PathBuf::from("/Users/a/Projects/green-endeavour");
+        let index = WorkspaceIndex::from_candidates(vec![primary.clone()]);
+
+        assert_eq!(index.resolve("codex", &transcript, &dir), Some(primary));
+
         let _ = fs::remove_dir_all(dir);
     }
 

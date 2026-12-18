@@ -298,7 +298,14 @@ fn load_route(path: &Path) -> Result<RouteRef> {
     let org_id = optional(&parsed, "KHOTAN_ORG_ID");
     let api_url = normalize_api_url(&api_url)?;
     let repo = path.parent().context("destination file has no parent")?;
-    let label = repo
+    // Conductor and Cursor name worktree folders after the task/branch. Keep
+    // credentials pinned to the checkout that supplied them, but present the
+    // primary repository name everywhere humans see a customer route.
+    let label_repo = primary_repo_for_worktree(repo)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| repo.to_path_buf());
+    let label = label_repo
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "customer".to_string());
@@ -672,6 +679,39 @@ mod tests {
         let route = resolve(&worktree).unwrap().unwrap();
         assert_eq!(route.org_id.as_deref(), Some("org"));
         assert_eq!(route.credential_path, repo.join(ENV_FILE));
+        let _ = fs::remove_dir_all(worktree);
+        let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn worktree_destination_uses_the_primary_repo_label() {
+        let repo = temp_repo("green-endeavour");
+        let parent = repo.parent().unwrap().to_path_buf();
+        let worktree = parent.join(format!(
+            "{}-feature-cor-1846",
+            repo.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(repo.join(".git").join("worktrees").join("branch")).unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                repo.join(".git").join("worktrees").join("branch").display()
+            ),
+        )
+        .unwrap();
+        write_env(
+            &worktree,
+            ENV_FILE,
+            "https://customer.example",
+            "key",
+            "org",
+        );
+
+        let route = resolve(&worktree).unwrap().unwrap();
+        assert_eq!(route.label, repo.file_name().unwrap().to_string_lossy());
+        assert_eq!(route.credential_path, worktree.join(ENV_FILE));
         let _ = fs::remove_dir_all(worktree);
         let _ = fs::remove_dir_all(repo);
     }
