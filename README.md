@@ -34,7 +34,7 @@ khotan-observer update --version v0.1.21
 That downloads `releases/latest` (or the pinned tag), checks the SHA-256,
 replaces `~/.local/bin/khotan-observer` on a new inode, and restarts a
 running LaunchAgent. `install` is the same command. A foreground `run` from
-v0.1.27 on sees the new binary within one poll and restarts itself in the same
+v0.1.28 on sees the new binary within one poll and restarts itself in the same
 terminal. An older foreground `run` keeps the old build until you press Ctrl-C
 and start it again.
 
@@ -134,7 +134,7 @@ continues the same durable backlog over more passes.
 Running in the foreground shows what it's doing:
 
 ```
-  khotan-observer  0.1.27
+  khotan-observer  0.1.28
 
     Sources    claude, codex, cursor
     Allow      podium-automation, chief-nutrition · 2 ready
