@@ -97,5 +97,5 @@
       refresh and credential fallback to the same repository family
 - [x] 11.3 Retain nested-repository collision detection through a Cursor
       slug-guided filesystem walk
-- [ ] 11.4 Run the full release gates and confirm the Vercel security review is
+- [x] 11.4 Run the full release gates and confirm the Vercel security review is
       clean
