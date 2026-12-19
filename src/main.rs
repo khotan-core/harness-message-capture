@@ -1097,7 +1097,7 @@ fn drain_with_workspaces(
     let mut lanes: Vec<Lane> = spool
         .routes()
         .into_iter()
-        .filter(|queued| destination::route_allowed(&queued.route, &cfg.allow_repos))
+        .filter(|queued| queued_route_allowed(queued, &cfg.allow_repos))
         .map(|queued| Lane {
             route: queued.route,
             budget: runtime.payload_bytes,
@@ -1172,6 +1172,14 @@ fn drain_with_workspaces(
         .collect()
 }
 
+fn queued_route_allowed(queued: &spool::RouteQueue, allow: &[String]) -> bool {
+    queued
+        .authorization_workspace
+        .as_deref()
+        .map(|workspace| destination::workspace_allowed(workspace, allow))
+        .unwrap_or_else(|| destination::route_allowed(&queued.route, allow))
+}
+
 fn route_turns(
     cfg: &Config,
     spool: &Spool,
@@ -1218,7 +1226,14 @@ fn resolve_credentials(
         return Ok((credentials.api_key, None));
     }
     for candidate in candidates {
-        if destination::same_identity(candidate, route) {
+        let same_repository = match (
+            candidate.credential_path.parent(),
+            route.credential_path.parent(),
+        ) {
+            (Some(candidate), Some(route)) => workspace::same_repository(candidate, route),
+            _ => false,
+        };
+        if same_repository && destination::same_identity(candidate, route) {
             if let Ok(credentials) = destination::read_credentials(candidate) {
                 return Ok((credentials.api_key, Some(candidate.credential_path.clone())));
             }
@@ -1639,6 +1654,24 @@ mod tests {
         assert_eq!(upload_record_limit(2_000, MIN_PAYLOAD_BUDGET), 1);
     }
 
+    #[test]
+    fn refreshed_credentials_do_not_replace_queue_authorization() {
+        let queued = spool::RouteQueue {
+            route: destination::RouteRef {
+                id: "route".into(),
+                org_id: Some("org".into()),
+                api_url: "https://example.com".into(),
+                key_fingerprint: Some(1),
+                credential_path: PathBuf::from("/tmp/allowed/env.khotan.local"),
+                label: "allowed".into(),
+            },
+            pending: 1,
+            authorization_workspace: Some(PathBuf::from("/tmp/revoked")),
+        };
+        assert!(!queued_route_allowed(&queued, &["allowed".into()]));
+        assert!(queued_route_allowed(&queued, &["revoked".into()]));
+    }
+
     /// The bug this replaced: routes were drained one at a time in label order,
     /// so a customer that never emptied kept every later customer at zero.
     #[test]
@@ -1827,14 +1860,23 @@ mod tests {
         let (origin, server) = spawn_customer("acme", "org-acme".into(), 1, Arc::clone(&order));
 
         // The file the queue was pinned to, now repurposed: no Khotan keys left.
-        let dead_repo = root.join("acme-dead");
-        std::fs::create_dir_all(dead_repo.join(".git")).unwrap();
+        let dead_repo = root
+            .join("conductor")
+            .join("workspaces")
+            .join("acme")
+            .join("dead");
+        std::fs::create_dir_all(&dead_repo).unwrap();
         let dead_env = dead_repo.join("env.khotan.local");
         std::fs::write(&dead_env, "SOME_OTHER_TOOL=1\n").unwrap();
 
         // A sibling checkout that still carries the same origin and key.
-        let live_repo = root.join("acme-live");
+        let live_repo = root.join("acme");
         std::fs::create_dir_all(live_repo.join(".git")).unwrap();
+        std::fs::write(
+            dead_repo.join(".git"),
+            format!("gitdir: {}/.git/worktrees/dead\n", live_repo.display()),
+        )
+        .unwrap();
         let live_env = live_repo.join("env.khotan.local");
         std::fs::write(
             &live_env,
@@ -1866,12 +1908,12 @@ mod tests {
             paused: false,
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
-            allow_repos: vec!["acme-dead".into(), "acme-live".into()],
+            allow_repos: vec!["acme".into()],
         };
         let drained = drain(&cfg, &spool, false);
 
         server.join().unwrap();
-        assert_eq!(drained["acme-live"].by_tool["cursor"], 1);
+        assert_eq!(drained["acme"].by_tool["cursor"], 1);
         assert_eq!(spool.pending(), 0, "the stranded record was delivered");
         // The queue now points at the live sibling's file.
         let meta = read_meta(&state, "acme-queue");

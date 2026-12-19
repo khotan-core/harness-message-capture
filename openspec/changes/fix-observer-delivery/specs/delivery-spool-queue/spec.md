@@ -98,3 +98,17 @@ currently discovered destination with the same key identity.
 
 - **WHEN** `kingston` and `flowstate-logistics` resolve to the same route identity
 - **THEN** the queue displays `flowstate-logistics` and keeps every pending record
+
+### Requirement: Queue authorization stays with its source repository
+
+Each queue SHALL retain the workspace whose allow-list decision authorized its
+records. Refreshing a label or credential path SHALL NOT replace that
+authorization, and metadata SHALL move only between checkouts of the same
+repository.
+
+#### Scenario: Another allowed repository shares a destination key
+
+- **WHEN** the original repository is removed from the allow list and another
+  allowed repository has the same origin and key
+- **THEN** the original queue remains unauthorized and none of its records are
+  uploaded through the other repository

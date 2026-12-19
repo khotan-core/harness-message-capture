@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 notify = "6"
 ureq = "2"
+# Already in the tree through ureq. Redirect replay must compare parsed origins
+# instead of raw URL prefixes before it resends an authenticated transcript.
+url = "2"
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` keeps key order when `repair-hooks` rewrites an agent's
 # settings file. Its `indexmap` is already in the tree through `toml`.

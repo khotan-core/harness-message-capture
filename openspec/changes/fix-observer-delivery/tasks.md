@@ -88,3 +88,14 @@
       start it paused, and confirm `kingston` displays as `flowstate-logistics`
       without changing the combined pending count
 - [ ] 10.3 Ship the release and reinstall, per AGENTS.md
+
+## 11. Close security review findings
+
+- [x] 11.1 Resolve redirects with parsed URLs and require the same scheme, host,
+      and effective port on every replay
+- [x] 11.2 Persist immutable queue authorization provenance and limit metadata
+      refresh and credential fallback to the same repository family
+- [x] 11.3 Retain nested-repository collision detection through a Cursor
+      slug-guided filesystem walk
+- [ ] 11.4 Run the full release gates and confirm the Vercel security review is
+      clean

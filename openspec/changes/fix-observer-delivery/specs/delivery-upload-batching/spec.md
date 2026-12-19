@@ -84,3 +84,16 @@ SHALL be reported on the customer's activity line.
 - **WHEN** one record alone is refused for its size
 - **THEN** that record is written to quarantine, the queue advances to the next
   record, and the activity line says a record was too big to send
+
+### Requirement: Redirect replay stays on the configured origin
+
+The observer SHALL resolve a body-preserving redirect as a parsed URL and SHALL
+replay the authenticated ingest POST only when its scheme, host, and effective
+port equal the configured destination origin on every hop.
+
+#### Scenario: A second redirect tries to change authority
+
+- **WHEN** a redirect first reaches the bare configured origin and a later hop
+  names a different host or port
+- **THEN** the observer refuses the later hop without sending the API key or
+  transcript body to it

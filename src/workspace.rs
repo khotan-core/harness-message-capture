@@ -14,6 +14,7 @@ const MAX_METADATA_BYTES: u64 = 256 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceIndex {
     candidates: Vec<PathBuf>,
+    search_roots: Vec<PathBuf>,
 }
 
 impl WorkspaceIndex {
@@ -24,12 +25,16 @@ impl WorkspaceIndex {
         }
         WorkspaceIndex {
             candidates: candidates.into_iter().collect(),
+            search_roots: search_roots.to_vec(),
         }
     }
 
     #[cfg(test)]
     pub fn from_candidates(candidates: Vec<PathBuf>) -> WorkspaceIndex {
-        WorkspaceIndex { candidates }
+        WorkspaceIndex {
+            candidates,
+            search_roots: Vec::new(),
+        }
     }
 
     pub fn candidates(&self) -> &[PathBuf] {
@@ -78,17 +83,66 @@ impl WorkspaceIndex {
             return Ok(None);
         };
 
-        let mut matches = self
+        let mut matches: BTreeSet<PathBuf> = self
             .candidates
             .iter()
-            .filter(|candidate| encoded_path(candidate, tool) == slug);
-        let Some(first) = matches.next().cloned() else {
+            .filter(|candidate| encoded_path(candidate, tool) == slug)
+            .cloned()
+            .collect();
+        if tool == "cursor" {
+            for root in &self.search_roots {
+                cursor_slug_matches(root, &slug, 0, &mut matches);
+            }
+        }
+        let mut matches = matches.into_iter();
+        let Some(first) = matches.next() else {
             return Ok(None);
         };
         if matches.next().is_some() {
             return Err("workspace path encoding matched multiple local directories");
         }
         Ok(Some(first))
+    }
+}
+
+/// Follow only filesystem branches whose lossy Cursor encoding can still equal
+/// the transcript slug. This retains nested repository identities for the
+/// ambiguity check without walking every file under every checkout.
+fn cursor_slug_matches(dir: &Path, slug: &str, depth: usize, out: &mut BTreeSet<PathBuf>) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let encoded = encoded_path(dir, "cursor");
+    if encoded == slug {
+        let has_env =
+            dir.join("env.khotan.local").is_file() || dir.join(".env.khotan.local").is_file();
+        if has_env || dir.join(".git").exists() {
+            out.insert(dir.to_path_buf());
+        }
+        return;
+    }
+    if !slug.starts_with(&format!("{encoded}-")) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            ".git" | "node_modules" | "target" | ".next" | "dist" | "build"
+        ) {
+            continue;
+        }
+        cursor_slug_matches(&entry.path(), slug, depth + 1, out);
     }
 }
 
@@ -235,6 +289,26 @@ pub fn primary_repo_for_worktree(workspace: &Path) -> Result<Option<PathBuf>> {
         root.push(component.as_os_str());
     }
     Ok(Some(root))
+}
+
+/// Whether two workspace paths are checkouts of the same repository. Known
+/// worktree layouts keep their repository name even after one checkout is
+/// archived, which lets queue metadata move within a repository but never to a
+/// different repository that happens to share the same destination key.
+pub fn same_repository(left: &Path, right: &Path) -> bool {
+    let primary = |path: &Path| {
+        primary_repo_for_worktree(path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| path.to_path_buf())
+    };
+    let left_primary = primary(left);
+    let right_primary = primary(right);
+    if left_primary == right_primary {
+        return true;
+    }
+    worktree_repo_name(left).is_some_and(|name| right_primary.file_name() == Some(name))
+        || worktree_repo_name(right).is_some_and(|name| left_primary.file_name() == Some(name))
 }
 
 #[cfg(test)]
@@ -392,6 +466,40 @@ mod tests {
         assert_eq!(index.candidates(), &[repo]);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cursor_resolution_still_detects_a_nested_repository_collision() {
+        let dir = temp_dir("nested-cursor-collision");
+        let parent_repo = dir.join("group");
+        let hidden_nested = parent_repo.join("repo");
+        let sibling = dir.join("group-repo");
+        fs::create_dir_all(parent_repo.join(".git")).unwrap();
+        fs::create_dir_all(hidden_nested.join(".git")).unwrap();
+        fs::create_dir_all(sibling.join(".git")).unwrap();
+        let source_root = dir.join("cursor");
+        let transcript = source_root
+            .join(encoded_path(&sibling, "cursor"))
+            .join("session.jsonl");
+
+        let index = WorkspaceIndex::discover(std::slice::from_ref(&dir));
+        assert!(!index.candidates().contains(&hidden_nested));
+        assert!(index
+            .resolve_checked("cursor", &transcript, &source_root)
+            .is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repository_equivalence_accepts_worktrees_but_not_shared_keys() {
+        let primary = PathBuf::from("/Users/a/Projects/flowstate-logistics");
+        let conductor = PathBuf::from("/Users/a/conductor/workspaces/flowstate-logistics/kingston");
+        assert!(same_repository(&primary, &conductor));
+        assert!(!same_repository(
+            &primary,
+            Path::new("/Users/a/Projects/another-customer")
+        ));
     }
 
     #[test]

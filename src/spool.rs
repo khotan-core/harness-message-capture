@@ -1,6 +1,7 @@
 use crate::config::state_dir;
 use crate::destination::RouteRef;
 use crate::record::Record;
+use crate::workspace::same_repository;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -11,6 +12,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RouteMetadata {
     route: RouteRef,
+    /// Repository whose allow-list decision authorized these queued records.
+    /// Labels and credential files may move between that repository's
+    /// worktrees, but this provenance never moves to another repository.
+    #[serde(default)]
+    authorization_workspace: Option<PathBuf>,
 }
 
 /// Where a route's delivery stands, kept beside its records so that dropping a
@@ -33,6 +39,7 @@ const COMPACT_AFTER: u64 = 8 * 1024 * 1024;
 pub struct RouteQueue {
     pub route: RouteRef,
     pub pending: usize,
+    pub authorization_workspace: Option<PathBuf>,
 }
 
 /// The two durable queues for one route. Live records may pass backlog, while
@@ -67,7 +74,10 @@ pub struct DeliveryBatch {
 /// Where a route's records go: an existing queue matched by its recorded
 /// identity, or a fresh directory to be created under the computed name.
 enum QueueDir {
-    Matched { dir: PathBuf, recorded: RouteRef },
+    Matched {
+        dir: PathBuf,
+        metadata: RouteMetadata,
+    },
     Fresh(PathBuf),
 }
 
@@ -88,19 +98,24 @@ fn queue_matches(recorded: &RouteRef, route: &RouteRef) -> bool {
     }
 }
 
+fn same_route_repository(left: &RouteRef, right: &RouteRef) -> bool {
+    match (
+        left.credential_path.parent(),
+        right.credential_path.parent(),
+    ) {
+        (Some(left), Some(right)) => same_repository(left, right),
+        _ => false,
+    }
+}
+
 /// Atomically write a queue's metadata. Credentials are referenced by path and
 /// never appear here; the key fingerprint is not the key.
-fn write_metadata(dir: &Path, route: &RouteRef) -> Result<()> {
+fn write_metadata(dir: &Path, metadata: &RouteMetadata) -> Result<()> {
     fs::create_dir_all(dir)?;
     let temp = dir.join("route.json.tmp");
     fs::write(
         &temp,
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&RouteMetadata {
-                route: route.clone()
-            })?
-        ),
+        format!("{}\n", serde_json::to_string_pretty(metadata)?),
     )?;
     fs::rename(temp, dir.join("route.json"))?;
     Ok(())
@@ -177,26 +192,48 @@ impl Spool {
         // name, so a queue written before identity moved to the key is appended
         // to rather than orphaned beside a freshly named one.
         let dir = match self.resolve_queue_dir(route)? {
-            QueueDir::Matched { dir, recorded } => {
+            QueueDir::Matched { dir, mut metadata } => {
                 // Adopt a legacy queue the first time its route is matched by
                 // stamping the key fingerprint into it. Refresh display and
                 // credential fields too: old queues can predate repository
                 // labels and otherwise hide their delivery errors from the
                 // allow-listed log view.
+                let recorded = metadata.route.clone();
                 let mut refreshed = recorded.clone();
+                let mut changed = false;
                 if refreshed.key_fingerprint.is_none() && route.key_fingerprint.is_some() {
                     refreshed.key_fingerprint = route.key_fingerprint;
                 }
-                refreshed.credential_path = route.credential_path.clone();
-                refreshed.label = route.label.clone();
+                if same_route_repository(&recorded, route) {
+                    refreshed.credential_path = route.credential_path.clone();
+                    refreshed.label = route.label.clone();
+                }
+                if metadata.authorization_workspace.is_none() {
+                    metadata.authorization_workspace =
+                        recorded.credential_path.parent().map(Path::to_path_buf);
+                    changed = true;
+                }
                 if refreshed != recorded {
-                    write_metadata(&dir, &refreshed)?;
+                    metadata.route = refreshed;
+                    changed = true;
+                }
+                if changed {
+                    write_metadata(&dir, &metadata)?;
                 }
                 dir
             }
             QueueDir::Fresh(dir) => {
                 fs::create_dir_all(&dir)?;
-                write_metadata(&dir, route)?;
+                write_metadata(
+                    &dir,
+                    &RouteMetadata {
+                        route: route.clone(),
+                        authorization_workspace: route
+                            .credential_path
+                            .parent()
+                            .map(Path::to_path_buf),
+                    },
+                )?;
                 dir
             }
         };
@@ -232,10 +269,7 @@ impl Spool {
                     continue;
                 };
                 if queue_matches(&metadata.route, route) {
-                    return Ok(QueueDir::Matched {
-                        dir,
-                        recorded: metadata.route,
-                    });
+                    return Ok(QueueDir::Matched { dir, metadata });
                 }
             }
         }
@@ -261,7 +295,7 @@ impl Spool {
             return Ok(());
         }
         metadata.route.org_id = Some(org.to_string());
-        write_metadata(&dir, &metadata.route)
+        write_metadata(&dir, &metadata)
     }
 
     /// Point a queue at a different destination file that carries the same
@@ -274,7 +308,7 @@ impl Spool {
             serde_json::from_str(&fs::read_to_string(&metadata_path)?)
                 .context("route metadata is malformed")?;
         metadata.route.credential_path = credential_path.to_path_buf();
-        write_metadata(&dir, &metadata.route)
+        write_metadata(&dir, &metadata)
     }
 
     /// Refresh labels and credential paths without changing the queue's stable
@@ -293,21 +327,32 @@ impl Spool {
             let Ok(metadata) = serde_json::from_str::<RouteMetadata>(&raw) else {
                 continue;
             };
-            let Some(candidate) = candidates
-                .iter()
-                .find(|candidate| queue_matches(&metadata.route, candidate))
-            else {
+            let Some(candidate) = candidates.iter().find(|candidate| {
+                queue_matches(&metadata.route, candidate)
+                    && same_route_repository(&metadata.route, candidate)
+            }) else {
                 continue;
             };
+            let mut metadata = metadata;
             let mut route = metadata.route.clone();
+            let mut changed = false;
+            if metadata.authorization_workspace.is_none() {
+                metadata.authorization_workspace =
+                    route.credential_path.parent().map(Path::to_path_buf);
+                changed = true;
+            }
             if route.key_fingerprint.is_none() && candidate.key_fingerprint.is_some() {
                 route.key_fingerprint = candidate.key_fingerprint;
             }
             route.credential_path = candidate.credential_path.clone();
             route.label = candidate.label.clone();
             if route != metadata.route {
-                write_metadata(&dir, &route)?;
+                metadata.route = route;
+                changed = true;
                 refreshed += 1;
+            }
+            if changed {
+                write_metadata(&dir, &metadata)?;
             }
         }
         Ok(refreshed)
@@ -346,7 +391,16 @@ impl Spool {
                 pending += cursor.pending;
             }
             if pending > 0 {
+                let authorization_workspace =
+                    metadata.authorization_workspace.clone().or_else(|| {
+                        metadata
+                            .route
+                            .credential_path
+                            .parent()
+                            .map(Path::to_path_buf)
+                    });
                 routes.push(RouteQueue {
+                    authorization_workspace,
                     route: metadata.route,
                     pending,
                 });
@@ -695,7 +749,7 @@ mod tests {
             org_id: Some(format!("org-{id}")),
             api_url: format!("https://{id}.example"),
             key_fingerprint: Some(crate::destination::key_fingerprint(id)),
-            credential_path: PathBuf::from(format!("/tmp/{id}.env")),
+            credential_path: PathBuf::from(format!("/tmp/{id}/env.khotan.local")),
             label: label.into(),
         }
     }
@@ -734,11 +788,15 @@ mod tests {
         let state = temp_state("refresh-route");
         let spool = Spool::at(state.clone());
         let stale = route("customer", "old-label");
+        let mut stale = stale;
+        stale.credential_path = PathBuf::from(
+            "/Users/a/conductor/workspaces/customer/customer-worktree/env.khotan.local",
+        );
         spool.append(&stale, &[record("old")]).unwrap();
 
         let mut current = stale.clone();
         current.label = "customer-repo".into();
-        current.credential_path = PathBuf::from("/tmp/customer-repo/env.khotan.local");
+        current.credential_path = PathBuf::from("/Users/a/Projects/customer/env.khotan.local");
         spool.append(&current, &[record("new")]).unwrap();
 
         let queues = spool.routes();
@@ -1062,18 +1120,44 @@ mod tests {
     fn discovered_route_refreshes_metadata_without_appending_a_record() {
         let state = temp_state("refresh-without-append");
         let spool = Spool::at(state.clone());
-        let stale = route("customer", "kingston");
+        let mut stale = route("customer", "kingston");
+        stale.credential_path = PathBuf::from(
+            "/Users/a/conductor/workspaces/flowstate-logistics/kingston/env.khotan.local",
+        );
         spool.append(&stale, &[record("waiting")]).unwrap();
 
         let mut current = stale.clone();
         current.label = "flowstate-logistics".into();
-        current.credential_path = PathBuf::from("/tmp/flowstate/env.khotan.local");
+        current.credential_path =
+            PathBuf::from("/Users/a/Projects/flowstate-logistics/env.khotan.local");
         assert_eq!(spool.refresh_routes(&[current.clone()]).unwrap(), 1);
 
         let queues = spool.routes();
         assert_eq!(queues[0].route.label, "flowstate-logistics");
         assert_eq!(queues[0].route.credential_path, current.credential_path);
         assert_eq!(queues[0].pending, 1);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn route_refresh_never_moves_authorization_to_another_repository() {
+        let state = temp_state("refresh-authorization");
+        let spool = Spool::at(state.clone());
+        let mut revoked = route("customer", "revoked-repo");
+        revoked.credential_path = PathBuf::from("/tmp/revoked-repo/env.khotan.local");
+        spool.append(&revoked, &[record("waiting")]).unwrap();
+
+        let mut allowed = revoked.clone();
+        allowed.label = "allowed-repo".into();
+        allowed.credential_path = PathBuf::from("/tmp/allowed-repo/env.khotan.local");
+        assert_eq!(spool.refresh_routes(&[allowed]).unwrap(), 0);
+
+        let queues = spool.routes();
+        assert_eq!(queues[0].route.label, "revoked-repo");
+        assert_eq!(
+            queues[0].authorization_workspace.as_deref(),
+            Some(Path::new("/tmp/revoked-repo"))
+        );
         let _ = fs::remove_dir_all(state);
     }
 

@@ -121,6 +121,23 @@ retryable. The observer waits for a valid `Retry-After` value when present, then
 reduces the batch. Without that header it waits briefly and uses the existing
 halving rule.
 
+**Queue identity does not replace repository authorization.** A queue records
+the workspace that originally authorized its records. Its label and credential
+path may refresh only within checkouts of that same repository, and delivery
+checks the immutable authorization workspace. Matching destination keys alone
+cannot move queued transcripts from a removed repository to an allowed one.
+
+**Redirects are resolved as URLs, not strings.** A 307/308 is joined against
+the current parsed URL and replayed only when scheme, host, and effective port
+still equal the configured origin. This keeps body-preserving platform
+redirects while preventing a second relative hop from changing authority.
+
+**Cursor ambiguity follows only matching filesystem branches.** Normal
+workspace discovery still stops at a repository boundary for performance. When
+a Cursor slug is resolved, a separate guided walk follows only directories
+whose lossy encoding can still equal that slug. Nested repositories therefore
+remain part of the collision check without scanning unrelated source trees.
+
 ## Risks / Trade-offs
 
 - Throughput is bounded by the uplink, not by the batch: two live passes moved

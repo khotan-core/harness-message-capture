@@ -83,6 +83,13 @@ scans for startup, missed events, and sources that cannot be watched.
   behind its length
 - **THEN** the missing records are durably queued as backlog
 
+#### Scenario: A Cursor path has a nested repository collision
+
+- **WHEN** a nested repository and a sibling path have the same lossy Cursor
+  encoding
+- **THEN** targeted resolution finds both identities and fails closed without a
+  recursive scan of unrelated source trees
+
 ### Requirement: Progress is reported while the pass runs
 
 The observer SHALL report what each route has delivered as the pass proceeds,

@@ -52,6 +52,13 @@ that never emptied kept every later customer at zero.
   `Retry-After` when Khotan applies backpressure.
 - Refresh old queue labels from the matching live destination, so queues created
   under an earlier checkout name show the customer repository name.
+- Replay a body-preserving redirect only when a parsed URL remains on the exact
+  configured origin.
+- Keep queue authorization pinned to the repository that captured its records,
+  even when a credential path or display label moves between that repository's
+  worktrees.
+- Preserve Cursor's fail-closed path-ambiguity check for nested repositories
+  without restoring a full recursive workspace scan.
 
 ## Capabilities
 
@@ -69,6 +76,8 @@ that never emptied kept every later customer at zero.
 ## Impact
 
 - `src/uploader.rs`: `Upload::TooLarge`, status- and body-bearing reasons.
+- `Cargo.toml`: direct use of ureq's existing `url` dependency for redirect
+  origin validation.
 - `src/spool.rs`: `cursor.json`, `peek_batch`, cursor-stepping `drop_front`,
   compaction, `pending_for`, `quarantine_front`.
 - `src/main.rs`: round-robin concurrent `drain` under `std::thread::scope`,

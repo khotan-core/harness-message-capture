@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use url::Url;
 
 #[derive(Serialize)]
 struct Batch<'a> {
@@ -201,23 +202,13 @@ fn post_with_redirects(
 }
 
 fn same_origin_redirect(origin: &str, current: &str, location: &str) -> Option<String> {
-    if location.starts_with("//") {
-        return None;
-    }
-    if let Some(path) = location.strip_prefix('/') {
-        return Some(format!("{origin}/{path}"));
-    }
-    if let Some(rest) = location.strip_prefix(origin) {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Some(location.to_string());
-        }
-        return None;
-    }
-    if location.contains("://") {
-        return None;
-    }
-    let parent = current.rsplit_once('/').map(|(parent, _)| parent)?;
-    Some(format!("{parent}/{location}"))
+    let origin = Url::parse(origin).ok()?;
+    let current = Url::parse(current).ok()?;
+    let next = current.join(location).ok()?;
+    let same_origin = origin.scheme() == next.scheme()
+        && origin.host_str() == next.host_str()
+        && origin.port_or_known_default() == next.port_or_known_default();
+    same_origin.then(|| next.into())
 }
 
 fn classify_response(response: Result<ureq::Response, ureq::Error>, operation: &str) -> Upload {
@@ -524,6 +515,19 @@ mod tests {
             "https://customer.khotan.com",
             "https://customer.khotan.com/ingest",
             "//attacker.example/ingest"
+        )
+        .is_none());
+
+        let bare = same_origin_redirect(
+            "https://customer.khotan.com",
+            "https://customer.khotan.com/ingest",
+            "https://customer.khotan.com",
+        )
+        .unwrap();
+        assert!(same_origin_redirect(
+            "https://customer.khotan.com",
+            &bare,
+            "https://127.0.0.1/private"
         )
         .is_none());
     }
