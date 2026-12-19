@@ -87,7 +87,7 @@
 - [x] 10.2 Stop the local observer, install the release build on a new inode,
       start it paused, and confirm `kingston` displays as `flowstate-logistics`
       without changing the combined pending count
-- [ ] 10.3 Ship the release and reinstall, per AGENTS.md
+- [x] 10.3 Ship the release and reinstall, per AGENTS.md
 
 ## 11. Close security review findings
 
