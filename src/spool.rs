@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RouteMetadata {
@@ -32,6 +33,35 @@ const COMPACT_AFTER: u64 = 8 * 1024 * 1024;
 pub struct RouteQueue {
     pub route: RouteRef,
     pub pending: usize,
+}
+
+/// The two durable queues for one route. Live records may pass backlog, while
+/// records inside either queue stay first-in, first-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueKind {
+    Live,
+    Backlog,
+}
+
+impl QueueKind {
+    fn records_name(self) -> &'static str {
+        match self {
+            QueueKind::Live => "live.ndjson",
+            QueueKind::Backlog => "records.ndjson",
+        }
+    }
+
+    fn cursor_name(self) -> &'static str {
+        match self {
+            QueueKind::Live => "live-cursor.json",
+            QueueKind::Backlog => "cursor.json",
+        }
+    }
+}
+
+pub struct DeliveryBatch {
+    pub records: Vec<Record>,
+    pub kind: QueueKind,
 }
 
 /// Where a route's records go: an existing queue matched by its recorded
@@ -78,8 +108,10 @@ fn write_metadata(dir: &Path, route: &RouteRef) -> Result<()> {
 
 /// Durable route-partitioned queues. Credentials are referenced by path and are
 /// never copied into queue records or metadata.
+#[derive(Clone)]
 pub struct Spool {
     root: PathBuf,
+    guard: Arc<Mutex<()>>,
 }
 
 impl Spool {
@@ -90,30 +122,54 @@ impl Spool {
     pub fn at(state_root: PathBuf) -> Spool {
         Spool {
             root: state_root.join("spool"),
+            guard: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ()> {
+        self.guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn route_dir(&self, route: &RouteRef) -> PathBuf {
         self.root.join(&route.id)
     }
 
+    #[cfg(test)]
     fn records_path(&self, route: &RouteRef) -> PathBuf {
-        self.route_dir(route).join("records.ndjson")
+        self.records_path_for(route, QueueKind::Backlog)
     }
 
+    #[cfg(test)]
     fn cursor_path(&self, route: &RouteRef) -> PathBuf {
-        self.route_dir(route).join("cursor.json")
+        self.cursor_path_for(route, QueueKind::Backlog)
     }
 
+    fn records_path_for(&self, route: &RouteRef, kind: QueueKind) -> PathBuf {
+        self.route_dir(route).join(kind.records_name())
+    }
+
+    fn cursor_path_for(&self, route: &RouteRef, kind: QueueKind) -> PathBuf {
+        self.route_dir(route).join(kind.cursor_name())
+    }
+
+    #[cfg(test)]
     fn read_cursor(&self, route: &RouteRef) -> Cursor {
         read_cursor_at(&self.cursor_path(route))
     }
 
-    fn write_cursor(&self, route: &RouteRef, cursor: &Cursor) -> Result<()> {
-        write_cursor_at(&self.route_dir(route), cursor)
+    pub fn append(&self, route: &RouteRef, records: &[Record]) -> Result<()> {
+        let _guard = self.lock();
+        self.append_unlocked(route, records, QueueKind::Backlog)
     }
 
-    pub fn append(&self, route: &RouteRef, records: &[Record]) -> Result<()> {
+    pub fn append_live(&self, route: &RouteRef, records: &[Record]) -> Result<()> {
+        let _guard = self.lock();
+        self.append_unlocked(route, records, QueueKind::Live)
+    }
+
+    fn append_unlocked(&self, route: &RouteRef, records: &[Record], kind: QueueKind) -> Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -123,15 +179,18 @@ impl Spool {
         let dir = match self.resolve_queue_dir(route)? {
             QueueDir::Matched { dir, recorded } => {
                 // Adopt a legacy queue the first time its route is matched by
-                // stamping the key fingerprint into it. Nothing else moves.
-                if recorded.key_fingerprint.is_none() && route.key_fingerprint.is_some() {
-                    write_metadata(
-                        &dir,
-                        &RouteRef {
-                            key_fingerprint: route.key_fingerprint,
-                            ..recorded
-                        },
-                    )?;
+                // stamping the key fingerprint into it. Refresh display and
+                // credential fields too: old queues can predate repository
+                // labels and otherwise hide their delivery errors from the
+                // allow-listed log view.
+                let mut refreshed = recorded.clone();
+                if refreshed.key_fingerprint.is_none() && route.key_fingerprint.is_some() {
+                    refreshed.key_fingerprint = route.key_fingerprint;
+                }
+                refreshed.credential_path = route.credential_path.clone();
+                refreshed.label = route.label.clone();
+                if refreshed != recorded {
+                    write_metadata(&dir, &refreshed)?;
                 }
                 dir
             }
@@ -141,7 +200,7 @@ impl Spool {
                 dir
             }
         };
-        let records_path = dir.join("records.ndjson");
+        let records_path = dir.join(kind.records_name());
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -151,9 +210,9 @@ impl Spool {
             f.write_all(b"\n")?;
         }
         f.sync_data()?;
-        let mut cursor = read_cursor_at(&dir.join("cursor.json"));
+        let mut cursor = read_cursor_at(&dir.join(kind.cursor_name()));
         scan_tail(&records_path, &mut cursor);
-        write_cursor_at(&dir, &cursor)?;
+        write_cursor_named(&dir, kind.cursor_name(), &cursor)?;
         Ok(())
     }
 
@@ -192,6 +251,7 @@ impl Spool {
     /// Record the organization the endpoint named for a queue that carried none,
     /// so a later disagreement is enforced. A no-op once it already holds one.
     pub fn pin_org(&self, route: &RouteRef, org: &str) -> Result<()> {
+        let _guard = self.lock();
         let dir = self.route_dir(route);
         let metadata_path = dir.join("route.json");
         let mut metadata: RouteMetadata =
@@ -207,6 +267,7 @@ impl Spool {
     /// Point a queue at a different destination file that carries the same
     /// identity, after the one it was pinned to stopped producing credentials.
     pub fn repoint(&self, route: &RouteRef, credential_path: &Path) -> Result<()> {
+        let _guard = self.lock();
         let dir = self.route_dir(route);
         let metadata_path = dir.join("route.json");
         let mut metadata: RouteMetadata =
@@ -216,7 +277,48 @@ impl Spool {
         write_metadata(&dir, &metadata.route)
     }
 
+    /// Refresh labels and credential paths without changing the queue's stable
+    /// directory or delivery cursors.
+    pub fn refresh_routes(&self, candidates: &[RouteRef]) -> Result<usize> {
+        let _guard = self.lock();
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Ok(0);
+        };
+        let mut refreshed = 0;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(raw) = fs::read_to_string(dir.join("route.json")) else {
+                continue;
+            };
+            let Ok(metadata) = serde_json::from_str::<RouteMetadata>(&raw) else {
+                continue;
+            };
+            let Some(candidate) = candidates
+                .iter()
+                .find(|candidate| queue_matches(&metadata.route, candidate))
+            else {
+                continue;
+            };
+            let mut route = metadata.route.clone();
+            if route.key_fingerprint.is_none() && candidate.key_fingerprint.is_some() {
+                route.key_fingerprint = candidate.key_fingerprint;
+            }
+            route.credential_path = candidate.credential_path.clone();
+            route.label = candidate.label.clone();
+            if route != metadata.route {
+                write_metadata(&dir, &route)?;
+                refreshed += 1;
+            }
+        }
+        Ok(refreshed)
+    }
+
     pub fn routes(&self) -> Vec<RouteQueue> {
+        let _guard = self.lock();
+        self.routes_unlocked()
+    }
+
+    fn routes_unlocked(&self) -> Vec<RouteQueue> {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return Vec::new();
         };
@@ -235,14 +337,18 @@ impl Spool {
             // The cursor already knows the count. Only bytes appended since the
             // last look are read here; counting 90 MB of lines every pass was
             // most of what a pass spent its time on.
-            let mut cursor = read_cursor_at(&dir.join("cursor.json"));
-            if scan_tail(&dir.join("records.ndjson"), &mut cursor) {
-                let _ = write_cursor_at(&dir, &cursor);
+            let mut pending = 0usize;
+            for kind in [QueueKind::Live, QueueKind::Backlog] {
+                let mut cursor = read_cursor_at(&dir.join(kind.cursor_name()));
+                if scan_tail(&dir.join(kind.records_name()), &mut cursor) {
+                    let _ = write_cursor_named(&dir, kind.cursor_name(), &cursor);
+                }
+                pending += cursor.pending;
             }
-            if cursor.pending > 0 {
+            if pending > 0 {
                 routes.push(RouteQueue {
                     route: metadata.route,
-                    pending: cursor.pending,
+                    pending,
                 });
             }
         }
@@ -252,26 +358,64 @@ impl Spool {
 
     /// Records still waiting for this one route.
     pub fn pending_for(&self, route: &RouteRef) -> usize {
-        let mut cursor = self.read_cursor(route);
-        scan_tail(&self.records_path(route), &mut cursor);
-        cursor.pending
+        let _guard = self.lock();
+        [QueueKind::Live, QueueKind::Backlog]
+            .into_iter()
+            .map(|kind| {
+                let mut cursor = read_cursor_at(&self.cursor_path_for(route, kind));
+                scan_tail(&self.records_path_for(route, kind), &mut cursor);
+                cursor.pending
+            })
+            .sum()
     }
 
     /// Read the front of the queue, stopping at `max_records` or once the
     /// serialized bytes would pass `max_bytes`. A record wider than the whole
     /// budget still comes back on its own: an outsized line must not wedge the
     /// route behind it.
+    #[cfg(test)]
     pub fn peek_batch(
         &self,
         route: &RouteRef,
         max_records: usize,
         max_bytes: usize,
     ) -> Result<Vec<Record>> {
+        let _guard = self.lock();
+        self.peek_kind_unlocked(route, QueueKind::Backlog, max_records, max_bytes)
+    }
+
+    pub fn peek_delivery_batch(
+        &self,
+        route: &RouteRef,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<DeliveryBatch> {
+        let _guard = self.lock();
+        let live = self.peek_kind_unlocked(route, QueueKind::Live, max_records, max_bytes)?;
+        if !live.is_empty() {
+            return Ok(DeliveryBatch {
+                records: live,
+                kind: QueueKind::Live,
+            });
+        }
+        Ok(DeliveryBatch {
+            records: self.peek_kind_unlocked(route, QueueKind::Backlog, max_records, max_bytes)?,
+            kind: QueueKind::Backlog,
+        })
+    }
+
+    fn peek_kind_unlocked(
+        &self,
+        route: &RouteRef,
+        kind: QueueKind,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Record>> {
         if max_records == 0 {
             return Ok(Vec::new());
         }
-        let path = self.records_path(route);
-        let cursor = self.read_cursor(route);
+        let path = self.records_path_for(route, kind);
+        let cursor = read_cursor_at(&self.cursor_path_for(route, kind));
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -304,12 +448,23 @@ impl Spool {
 
     /// Step the cursor past `n` delivered records. The queue file itself is
     /// left alone until the delivered prefix is large enough to be worth a copy.
+    #[cfg(test)]
     pub fn drop_front(&self, route: &RouteRef, n: usize) -> Result<()> {
+        let _guard = self.lock();
+        self.drop_front_unlocked(route, QueueKind::Backlog, n)
+    }
+
+    pub fn drop_delivery_front(&self, route: &RouteRef, kind: QueueKind, n: usize) -> Result<()> {
+        let _guard = self.lock();
+        self.drop_front_unlocked(route, kind, n)
+    }
+
+    fn drop_front_unlocked(&self, route: &RouteRef, kind: QueueKind, n: usize) -> Result<()> {
         if n == 0 {
             return Ok(());
         }
-        let path = self.records_path(route);
-        let mut cursor = self.read_cursor(route);
+        let path = self.records_path_for(route, kind);
+        let mut cursor = read_cursor_at(&self.cursor_path_for(route, kind));
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(_) => return Ok(()),
@@ -341,14 +496,15 @@ impl Spool {
         } else if cursor.offset > COMPACT_AFTER {
             compact(&path, &mut cursor)?;
         }
-        self.write_cursor(route, &cursor)
+        write_cursor_named(&self.route_dir(route), kind.cursor_name(), &cursor)
     }
 
     /// Park the front record and step over it. One record the server will never
     /// accept must not hold the rest of a customer's queue hostage.
-    pub fn quarantine_front(&self, route: &RouteRef) -> Result<()> {
-        let path = self.records_path(route);
-        let cursor = self.read_cursor(route);
+    pub fn quarantine_front(&self, route: &RouteRef, kind: QueueKind) -> Result<()> {
+        let _guard = self.lock();
+        let path = self.records_path_for(route, kind);
+        let cursor = read_cursor_at(&self.cursor_path_for(route, kind));
         let mut reader = BufReader::new(File::open(&path)?);
         reader.seek(SeekFrom::Start(cursor.offset))?;
         let mut line = Vec::new();
@@ -371,15 +527,24 @@ impl Spool {
         }
         file.write_all(&line)?;
         file.sync_data()?;
-        self.drop_front(route, 1)
+        self.drop_front_unlocked(route, kind, 1)
     }
 
     pub fn pending(&self) -> usize {
-        self.routes().iter().map(|route| route.pending).sum()
+        let _guard = self.lock();
+        self.routes_unlocked()
+            .iter()
+            .map(|route| route.pending)
+            .sum()
     }
 
     pub fn clear(&self) -> Result<usize> {
-        let count = self.pending();
+        let _guard = self.lock();
+        let count = self
+            .routes_unlocked()
+            .iter()
+            .map(|route| route.pending)
+            .sum();
         match fs::remove_dir_all(&self.root) {
             Ok(()) => Ok(count),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(count),
@@ -389,6 +554,7 @@ impl Spool {
 
     /// Move the v1 unrouted queue out of the delivery path exactly once.
     pub fn quarantine_legacy(&self) -> Result<Option<PathBuf>> {
+        let _guard = self.lock();
         let state = self
             .root
             .parent()
@@ -432,11 +598,16 @@ fn read_cursor_at(path: &Path) -> Cursor {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn write_cursor_at(dir: &Path, cursor: &Cursor) -> Result<()> {
+    write_cursor_named(dir, "cursor.json", cursor)
+}
+
+fn write_cursor_named(dir: &Path, name: &str, cursor: &Cursor) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let temp = dir.join("cursor.json.tmp");
+    let temp = dir.join(format!("{name}.tmp"));
     fs::write(&temp, format!("{}\n", serde_json::to_string(cursor)?))?;
-    fs::rename(temp, dir.join("cursor.json"))?;
+    fs::rename(temp, dir.join(name))?;
     Ok(())
 }
 
@@ -559,6 +730,27 @@ mod tests {
     }
 
     #[test]
+    fn matching_queue_refreshes_stale_label_and_credential_path() {
+        let state = temp_state("refresh-route");
+        let spool = Spool::at(state.clone());
+        let stale = route("customer", "old-label");
+        spool.append(&stale, &[record("old")]).unwrap();
+
+        let mut current = stale.clone();
+        current.label = "customer-repo".into();
+        current.credential_path = PathBuf::from("/tmp/customer-repo/env.khotan.local");
+        spool.append(&current, &[record("new")]).unwrap();
+
+        let queues = spool.routes();
+        assert_eq!(queues.len(), 1);
+        assert_eq!(queues[0].route.label, "customer-repo");
+        assert_eq!(queues[0].route.credential_path, current.credential_path);
+        assert_eq!(queues[0].route.org_id, stale.org_id);
+        assert_eq!(queues[0].pending, 2);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
     fn corrupt_line_blocks_instead_of_skewing_drop_count() {
         let state = temp_state("corrupt");
         let spool = Spool::at(state.clone());
@@ -669,7 +861,7 @@ mod tests {
             .append(&route, &[record("too-wide"), record("next")])
             .unwrap();
 
-        spool.quarantine_front(&route).unwrap();
+        spool.quarantine_front(&route, QueueKind::Backlog).unwrap();
 
         assert_eq!(
             spool.peek_batch(&route, 10, usize::MAX).unwrap()[0].line,
@@ -835,6 +1027,82 @@ mod tests {
             meta.route.credential_path,
             PathBuf::from("/tmp/sibling.env")
         );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn live_records_pass_backlog_and_both_queues_survive_restart() {
+        let state = temp_state("live-priority");
+        let route = route("one", "one");
+        let spool = Spool::at(state.clone());
+        spool
+            .append(&route, &[record("backlog-1"), record("backlog-2")])
+            .unwrap();
+        spool.append_live(&route, &[record("live")]).unwrap();
+
+        assert_eq!(spool.pending_for(&route), 3);
+        let batch = spool.peek_delivery_batch(&route, 10, usize::MAX).unwrap();
+        assert_eq!(batch.kind, QueueKind::Live);
+        assert_eq!(batch.records[0].line, "live");
+        spool
+            .drop_delivery_front(&route, batch.kind, batch.records.len())
+            .unwrap();
+
+        let restarted = Spool::at(state.clone());
+        assert_eq!(restarted.pending_for(&route), 2);
+        let batch = restarted
+            .peek_delivery_batch(&route, 10, usize::MAX)
+            .unwrap();
+        assert_eq!(batch.kind, QueueKind::Backlog);
+        assert_eq!(batch.records[0].line, "backlog-1");
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn discovered_route_refreshes_metadata_without_appending_a_record() {
+        let state = temp_state("refresh-without-append");
+        let spool = Spool::at(state.clone());
+        let stale = route("customer", "kingston");
+        spool.append(&stale, &[record("waiting")]).unwrap();
+
+        let mut current = stale.clone();
+        current.label = "flowstate-logistics".into();
+        current.credential_path = PathBuf::from("/tmp/flowstate/env.khotan.local");
+        assert_eq!(spool.refresh_routes(&[current.clone()]).unwrap(), 1);
+
+        let queues = spool.routes();
+        assert_eq!(queues[0].route.label, "flowstate-logistics");
+        assert_eq!(queues[0].route.credential_path, current.credential_path);
+        assert_eq!(queues[0].pending, 1);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn concurrent_append_and_delivery_keep_every_cursor_update() {
+        let state = temp_state("concurrent");
+        let spool = Spool::at(state.clone());
+        let route = route("one", "one");
+        spool.append(&route, &[record("backlog")]).unwrap();
+
+        std::thread::scope(|scope| {
+            let writer = spool.clone();
+            let writer_route = route.clone();
+            scope.spawn(move || {
+                for index in 0..100 {
+                    writer
+                        .append_live(&writer_route, &[record(&format!("live-{index}"))])
+                        .unwrap();
+                }
+            });
+            let reader = spool.clone();
+            let reader_route = route.clone();
+            scope.spawn(move || {
+                reader.drop_front(&reader_route, 1).unwrap();
+            });
+        });
+
+        assert_eq!(spool.pending_for(&route), 100);
+        assert_eq!(spool.routes()[0].pending, 100);
         let _ = fs::remove_dir_all(state);
     }
 }

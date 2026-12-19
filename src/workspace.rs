@@ -120,6 +120,14 @@ fn scan_candidates(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
     if has_env || has_git {
         out.insert(dir.to_path_buf());
     }
+    // A Git checkout is already the candidate we need. Walking through its
+    // source tree turns every observer pass into a scan of node_modules,
+    // generated assets, and nested caches, while never producing a more useful
+    // workspace. Worktree containers do not have their own `.git`, so they are
+    // still traversed until each concrete worktree is found.
+    if has_git && depth > 0 {
+        return;
+    }
 
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -369,6 +377,33 @@ mod tests {
             primary_repo_for_worktree(&worktree).unwrap(),
             Some(repo.clone())
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn candidate_scan_stops_at_a_repository_boundary() {
+        let dir = temp_dir("scan-boundary");
+        let repo = dir.join("customer");
+        let nested = repo.join("generated").join("nested-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(nested.join(".git")).unwrap();
+
+        let index = WorkspaceIndex::discover(std::slice::from_ref(&dir));
+        assert_eq!(index.candidates(), &[repo]);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_search_root_that_is_itself_a_repo_still_exposes_child_repos() {
+        let dir = temp_dir("meta-repo-root");
+        let child = dir.join("customer");
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(child.join(".git")).unwrap();
+
+        let index = WorkspaceIndex::discover(std::slice::from_ref(&dir));
+        assert_eq!(index.candidates(), &[dir.clone(), child]);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -80,6 +80,7 @@ pub fn dim(s: &str) -> String {
 }
 
 /// `podium-automation (Send worked, local delete failed)`
+#[cfg(test)]
 pub fn attributed(label: &str, means: &str) -> String {
     format!("{label} ({means})")
 }

@@ -23,6 +23,12 @@ its own rather than held back.
 - **WHEN** the record at the front of the queue is larger than the byte budget
 - **THEN** that record is sent alone rather than leaving the queue stalled
 
+#### Scenario: Small records reach the server contract limit
+
+- **WHEN** more than 200 small records fit inside the byte budget
+- **THEN** the request carries 200 records because the ingest schema accepts at
+  most 200
+
 ### Requirement: A refusal names its status and the server's own words
 
 Every delivery failure reported to the log SHALL name the operation and the HTTP
@@ -61,13 +67,17 @@ NOT shrink any batch, because that request carries no records.
 - **THEN** the route is reported as a retryable server error, not as a size
   problem
 
+#### Scenario: Backpressure names a retry delay
+
+- **WHEN** a retryable response carries a valid `Retry-After` delay
+- **THEN** the observer waits for that delay before attempting the smaller batch
+
 ### Requirement: A record no batch size can carry is set aside
 
-When a request carrying exactly one record is refused for its size, the observer
-SHALL move that record to a quarantine file under its state directory and
-advance past it, so the rest of that customer's queue keeps moving. The record
-SHALL NOT be deleted, and the move SHALL be reported on the customer's activity
-line.
+The observer SHALL move a single record refused for its size to a quarantine
+file under its state directory and advance past it, so the rest of that
+customer's queue keeps moving. The record SHALL NOT be deleted, and the move
+SHALL be reported on the customer's activity line.
 
 #### Scenario: A single outsized record blocks the front of a queue
 

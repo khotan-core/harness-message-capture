@@ -273,6 +273,7 @@ impl Snapshot {
 
 pub fn run() -> Result<()> {
     ensure_interactive(picker::is_interactive())?;
+    refresh_queue_routes();
     let mut terminal = DashboardTerminal::enter()?;
     let mut snapshot = Snapshot::read()?;
     let mut refreshed = Instant::now();
@@ -306,7 +307,7 @@ pub fn run() -> Result<()> {
             Action::Resume => control::resume()?,
             Action::Stop => agent::stop()?,
             Action::EditRepositories => {
-                terminal.suspend()?;
+                terminal.begin_workspace_editor()?;
                 let edited = edit_repositories();
                 terminal.resume()?;
                 edited?;
@@ -319,6 +320,15 @@ pub fn run() -> Result<()> {
         refreshed = Instant::now();
     }
     Ok(())
+}
+
+fn refresh_queue_routes() {
+    let Ok(cfg) = Config::load() else {
+        return;
+    };
+    let workspaces = crate::workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    let routes = crate::destination::discover_routes(workspaces.candidates(), &cfg.allow_repos);
+    let _ = Spool::open().refresh_routes(&routes);
 }
 
 fn edit_repositories() -> Result<()> {
@@ -360,12 +370,12 @@ impl DashboardTerminal {
         Ok(())
     }
 
-    fn suspend(&mut self) -> Result<()> {
+    fn begin_workspace_editor(&mut self) -> Result<()> {
         if self.raw.is_none() {
             return Ok(());
         }
         let mut stderr = std::io::stderr();
-        write!(stderr, "{RESET}\x1b[?1049l")?;
+        write!(stderr, "{}", workspace_editor_loading())?;
         stderr.flush()?;
         drop(self.raw.take());
         Ok(())
@@ -378,6 +388,16 @@ impl DashboardTerminal {
         self.raw = Some(picker::RawMode::enable()?);
         self.enter_screen()
     }
+}
+
+/// Keep repository discovery inside the dashboard's alternate screen. Leaving
+/// that screen made the terminal snap back to the shell for several seconds,
+/// which looked exactly like the dashboard had closed while worktree discovery
+/// was still running.
+fn workspace_editor_loading() -> String {
+    format!(
+        "{FOREST}{CREAM}\x1b[2J\x1b[H\r\n  {YELLOW}\x1b[1mKHOTAN OBSERVER\x1b[22m{CREAM}\r\n\r\n  Finding Khotan workspaces…\r\n  {MUTED}Repositories and worktrees are being indexed. This may take a moment.{CREAM}\r\n\r\n"
+    )
 }
 
 impl Drop for DashboardTerminal {
@@ -480,7 +500,7 @@ fn ambient_fill(start: usize, width: usize, row: usize, tick: u64) -> String {
             .wrapping_mul(37)
             ^ row.wrapping_mul(67)
             ^ (tick as usize).wrapping_mul(13);
-        if moving % 97 == 0 {
+        if moving.is_multiple_of(97) {
             let (color, glyph) = match (column + row + tick as usize) % 3 {
                 0 => (YELLOW, '·'),
                 1 => (SKY, '✦'),
@@ -653,6 +673,14 @@ mod tests {
         assert!(error.contains("control needs a terminal"));
         assert!(error.contains("pause"));
         assert!(error.contains("throttle"));
+    }
+
+    #[test]
+    fn workspace_editor_stays_inside_dashboard_screen_while_discovering() {
+        let frame = workspace_editor_loading();
+        assert!(frame.contains("Finding Khotan workspaces"));
+        assert!(frame.contains("worktrees are being indexed"));
+        assert!(!frame.contains("\x1b[?1049l"));
     }
 
     #[test]

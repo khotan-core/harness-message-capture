@@ -441,8 +441,10 @@ fn status() -> Result<()> {
     }
     let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
     let routes = destination::discover_routes(workspaces.candidates(), &cfg.allow_repos);
+    let spool = Spool::open();
+    let _ = spool.refresh_routes(&routes);
     println!("customer routes: {}", routes.len());
-    for route in routes {
+    for route in &routes {
         println!("  {}", route.label);
     }
     // A destination file that cannot upload is worth naming: without this a
@@ -479,7 +481,6 @@ fn status() -> Result<()> {
     }
     let offsets = Offsets::load();
     println!("tracked files: {}", offsets.len());
-    let spool = Spool::open();
     println!("spool pending: {}", spool.pending());
     println!(
         "legacy quarantine: {}",
@@ -572,8 +573,10 @@ fn watch(args: &[String]) -> Result<()> {
     let _ = watcher.watch(&config_dir, RecursiveMode::NonRecursive);
 
     let tools: Vec<&str> = srcs.iter().map(|s| s.tool).collect();
-    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
-    let route_count = destination::discover_routes(workspaces.candidates(), &cfg.allow_repos).len();
+    let mut workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    let routes = destination::discover_routes(workspaces.candidates(), &cfg.allow_repos);
+    let _ = spool.refresh_routes(&routes);
+    let route_count = routes.len();
     log::banner(
         &tools,
         route_count,
@@ -586,13 +589,24 @@ fn watch(args: &[String]) -> Result<()> {
     update::warn_if_stale();
     // `update` restarts the LaunchAgent itself. A foreground run restarts here.
     let mut running = (!background).then(update::RunningBinary::current).flatten();
+    let (delivery_tx, delivery_handle) = delivery_worker(spool.clone(), parsed.all_logs);
 
     // Catch up on anything appended while we were stopped, unless the persisted
     // control state says this process must remain idle.
-    let mut last_scan = None;
+    let mut last_full_scan = None;
     if !cfg.paused {
-        scan_and_report(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs);
-        last_scan = Some(std::time::Instant::now());
+        scan_and_report_with(
+            &cfg,
+            &srcs,
+            &mut offsets,
+            &spool,
+            parsed.all_logs,
+            &workspaces,
+            ScanFiles::Full,
+            CaptureQueue::Backlog,
+        );
+        let _ = delivery_tx.send(());
+        last_full_scan = Some(std::time::Instant::now());
     } else {
         log::warn("Paused · run `khotan-observer resume` or open `control`");
     }
@@ -606,7 +620,9 @@ fn watch(args: &[String]) -> Result<()> {
         let resumed = was_paused && !cfg.paused;
         let runtime = cfg.throttle.budget();
         let scan_period = Duration::from_secs(cfg.poll_secs).max(runtime.min_scan_interval);
-        let elapsed = last_scan.map(|scan| scan.elapsed()).unwrap_or(scan_period);
+        let elapsed = last_full_scan
+            .map(|scan| scan.elapsed())
+            .unwrap_or(scan_period);
         let wait = if resumed {
             Duration::from_millis(1)
         } else if cfg.paused {
@@ -616,34 +632,65 @@ fn watch(args: &[String]) -> Result<()> {
                 .saturating_sub(elapsed)
                 .max(Duration::from_millis(1))
         };
-        let should_scan = match rx.recv_timeout(wait) {
+        let scan = match rx.recv_timeout(wait) {
             Ok(event) => {
-                let config_only = event.as_ref().map(event_is_config).unwrap_or(false);
-                if config_only {
-                    continue;
-                }
                 // Debounce a burst of writes, then coalesce into one scan.
                 std::thread::sleep(Duration::from_millis(300));
-                while rx.try_recv().is_ok() {}
+                let mut paths = event.map(|event| event.paths).unwrap_or_default();
+                while let Ok(event) = rx.try_recv() {
+                    if let Ok(event) = event {
+                        paths.extend(event.paths);
+                    }
+                }
                 if let Ok(next) = Config::load() {
                     cfg = next;
                 }
-                !cfg.paused
-                    && last_scan
-                        .map(|scan| scan.elapsed() >= cfg.throttle.budget().min_scan_interval)
-                        .unwrap_or(true)
+                let now_resumed = was_paused && !cfg.paused;
+                if cfg.paused {
+                    None
+                } else if now_resumed {
+                    Some(ScanRequest::Full)
+                } else {
+                    paths.retain(|path| !path_is_config(path));
+                    (!paths.is_empty()).then_some(ScanRequest::Changed(paths))
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Fallback pass: covers missed events and retries the spool.
-                !cfg.paused
+                (!cfg.paused).then_some(ScanRequest::Full)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        if should_scan {
-            if scan_and_report(&cfg, &srcs, &mut offsets, &spool, parsed.all_logs) {
+        if let Some(scan) = scan {
+            let full = matches!(&scan, ScanRequest::Full);
+            if full {
+                workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+            }
+            let queue = if full {
+                CaptureQueue::Backlog
+            } else {
+                CaptureQueue::Live
+            };
+            let scan_files = match &scan {
+                ScanRequest::Full => ScanFiles::Full,
+                ScanRequest::Changed(paths) => ScanFiles::Changed(paths),
+            };
+            if scan_and_report_with(
+                &cfg,
+                &srcs,
+                &mut offsets,
+                &spool,
+                parsed.all_logs,
+                &workspaces,
+                scan_files,
+                queue,
+            ) {
                 last_output = std::time::Instant::now();
             }
-            last_scan = Some(std::time::Instant::now());
+            let _ = delivery_tx.send(());
+            if full {
+                last_full_scan = Some(std::time::Instant::now());
+            }
         }
         if last_output.elapsed() >= IDLE_HEARTBEAT {
             log::idle(offsets.len(), spool.pending());
@@ -661,23 +708,86 @@ fn watch(args: &[String]) -> Result<()> {
             }
         }
     }
+    drop(delivery_tx);
+    // Do not wait for an in-flight network request on Ctrl-C or `stop`.
+    // Dropping the handle lets process shutdown leave any unacknowledged batch
+    // on disk for the next run.
+    drop(delivery_handle);
     Ok(())
 }
 
-fn event_is_config(event: &notify::Event) -> bool {
+fn path_is_config(path: &Path) -> bool {
     let dir = config::config_dir();
-    event.paths.iter().any(|path| path.parent() == Some(&dir))
+    path.parent() == Some(&dir)
 }
 
-fn scan_and_report(
+fn delivery_worker(
+    spool: Spool,
+    all_logs: bool,
+) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || loop {
+        let cfg = match Config::load() {
+            Ok(cfg) => cfg,
+            Err(_) => match rx.recv_timeout(Duration::from_secs(5)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            },
+        };
+        let wait = if spool.pending() == 0 {
+            Duration::from_secs(30)
+        } else {
+            cfg.throttle
+                .budget()
+                .min_scan_interval
+                .max(Duration::from_secs(1))
+        };
+        if !wait_for_delivery(&rx, wait) {
+            return;
+        }
+        let cfg = match Config::load() {
+            Ok(cfg) if !cfg.paused => cfg,
+            _ => continue,
+        };
+        if spool.pending() == 0 {
+            continue;
+        }
+        let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+        report(
+            drain_pass(&cfg, &spool, all_logs, &workspaces),
+            &cfg.allow_repos,
+            all_logs,
+        );
+    });
+    (tx, handle)
+}
+
+fn wait_for_delivery(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
+    match rx.recv_timeout(wait) {
+        Ok(()) => {
+            while rx.try_recv().is_ok() {}
+            true
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => true,
+        Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_and_report_with(
     cfg: &Config,
     srcs: &[sources::Source],
     offsets: &mut Offsets,
     spool: &Spool,
     all_logs: bool,
+    workspaces: &workspace::WorkspaceIndex,
+    scan: ScanFiles<'_>,
+    queue: CaptureQueue,
 ) -> bool {
     report(
-        scan_and_ship(cfg, srcs, offsets, spool, all_logs),
+        scan_with_workspaces(
+            cfg, srcs, offsets, spool, all_logs, workspaces, scan, queue, false,
+        ),
         &cfg.allow_repos,
         all_logs,
     )
@@ -687,6 +797,23 @@ fn scan_and_report(
 #[derive(Default)]
 struct Pass {
     lines: Vec<log::Activity>,
+}
+
+#[derive(Clone, Copy)]
+enum ScanFiles<'a> {
+    Full,
+    Changed(&'a [PathBuf]),
+}
+
+enum ScanRequest {
+    Full,
+    Changed(Vec<PathBuf>),
+}
+
+#[derive(Clone, Copy)]
+enum CaptureQueue {
+    Live,
+    Backlog,
 }
 
 fn activity_key(label: &str, tool: Option<&str>) -> (String, Option<String>) {
@@ -751,34 +878,74 @@ fn scan_and_ship(
     spool: &Spool,
     all_logs: bool,
 ) -> Pass {
+    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    scan_with_workspaces(
+        cfg,
+        srcs,
+        offsets,
+        spool,
+        all_logs,
+        &workspaces,
+        ScanFiles::Full,
+        CaptureQueue::Backlog,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_with_workspaces(
+    cfg: &Config,
+    srcs: &[sources::Source],
+    offsets: &mut Offsets,
+    spool: &Spool,
+    all_logs: bool,
+    workspaces: &workspace::WorkspaceIndex,
+    scan: ScanFiles<'_>,
+    queue: CaptureQueue,
+    drain_after: bool,
+) -> Pass {
     let mut observer: Vec<log::Activity> = Vec::new();
-    match spool.quarantine_legacy() {
-        Ok(Some(_)) => {
-            let mut line = log::Activity::new("queue");
-            line.set_means(log::Tone::Warning, "Old pre-route queue was set aside");
-            observer.push(line);
-        }
-        Ok(None) => {}
-        Err(_) => {
-            let mut line = log::Activity::new("queue");
-            line.set_means(log::Tone::Error, "Old pre-route queue could not be moved");
-            observer.push(line);
+    if matches!(scan, ScanFiles::Full) {
+        match spool.quarantine_legacy() {
+            Ok(Some(_)) => {
+                let mut line = log::Activity::new("queue");
+                line.set_means(log::Tone::Warning, "Old pre-route queue was set aside");
+                observer.push(line);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let mut line = log::Activity::new("queue");
+                line.set_means(log::Tone::Error, "Old pre-route queue could not be moved");
+                observer.push(line);
+            }
         }
     }
 
-    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
-    let files = capture::collect_new_bounded(
-        srcs,
-        offsets,
-        &workspaces,
-        &cfg.allow_repos,
-        cfg.throttle.budget().max_read_per_file,
-    );
+    let files = match scan {
+        ScanFiles::Full => capture::collect_new_bounded(
+            srcs,
+            offsets,
+            workspaces,
+            &cfg.allow_repos,
+            cfg.throttle.budget().max_read_per_file,
+        ),
+        ScanFiles::Changed(paths) => capture::collect_changed_bounded(
+            srcs,
+            paths,
+            offsets,
+            workspaces,
+            &cfg.allow_repos,
+            cfg.throttle.budget().max_read_per_file,
+        ),
+    };
     let mut repos: BTreeMap<(String, Option<String>), log::Activity> = BTreeMap::new();
     let mut offsets_changed = false;
     for file in files {
         match &file.route {
-            Some(route) => match spool.append(route, &file.records) {
+            Some(route) => match match queue {
+                CaptureQueue::Live => spool.append_live(route, &file.records),
+                CaptureQueue::Backlog => spool.append(route, &file.records),
+            } {
                 Ok(()) => {
                     repo_entry(&mut repos, &route.label, Some(file.tool)).captured +=
                         file.records.len();
@@ -803,14 +970,39 @@ fn scan_and_ship(
             }
         }
     }
-    if offsets_changed {
-        if offsets.save().is_err() {
-            let mut line = log::Activity::new("observer");
-            line.set_means(log::Tone::Error, "Progress file did not write");
-            observer.push(line);
-        }
+    if offsets_changed && offsets.save().is_err() {
+        let mut line = log::Activity::new("observer");
+        line.set_means(log::Tone::Error, "Progress file did not write");
+        observer.push(line);
     }
-    let drained = drain(cfg, spool, all_logs);
+    let drained = if drain_after {
+        drain_with_workspaces(cfg, spool, all_logs, workspaces)
+    } else {
+        BTreeMap::new()
+    };
+    pass_with_delivery(repos, observer, drained, spool)
+}
+
+fn drain_pass(
+    cfg: &Config,
+    spool: &Spool,
+    all_logs: bool,
+    workspaces: &workspace::WorkspaceIndex,
+) -> Pass {
+    pass_with_delivery(
+        BTreeMap::new(),
+        Vec::new(),
+        drain_with_workspaces(cfg, spool, all_logs, workspaces),
+        spool,
+    )
+}
+
+fn pass_with_delivery(
+    mut repos: BTreeMap<(String, Option<String>), log::Activity>,
+    observer: Vec<log::Activity>,
+    drained: BTreeMap<String, DrainResult>,
+    spool: &Spool,
+) -> Pass {
     for (label, uploaded) in &drained {
         for (tool, count) in &uploaded.by_tool {
             if *count > 0 {
@@ -857,6 +1049,8 @@ struct DrainResult {
 /// Smallest budget a size refusal may drive a route down to. Below this it is
 /// the front record, not the batch, that the server will not take.
 const MIN_PAYLOAD_BUDGET: usize = 32 * 1024;
+/// `apps/web/lib/ai-capture/schema.ts` accepts at most 200 records per request.
+const SERVER_RECORD_LIMIT: usize = 200;
 
 /// One customer's place in the round robin.
 struct Lane {
@@ -881,13 +1075,25 @@ enum Turn {
 /// Give every customer a turn every cycle until the queues empty or the pass
 /// budget runs out. Draining one route to the bottom before starting the next
 /// starved every customer whose label sorted later.
+#[cfg(test)]
 fn drain(cfg: &Config, spool: &Spool, all_logs: bool) -> BTreeMap<String, DrainResult> {
+    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    drain_with_workspaces(cfg, spool, all_logs, &workspaces)
+}
+
+fn drain_with_workspaces(
+    cfg: &Config,
+    spool: &Spool,
+    all_logs: bool,
+    workspaces: &workspace::WorkspaceIndex,
+) -> BTreeMap<String, DrainResult> {
     let runtime = cfg.throttle.budget();
     let deadline = std::time::Instant::now() + runtime.drain_duration;
     // Live destinations on the machine, used to re-point a queue whose pinned
-    // file died at a sibling checkout carrying the same key.
-    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    // file died at a sibling checkout carrying the same key. The capture pass
+    // already built this index, so reuse it instead of walking every root twice.
     let candidates = destination::discover_routes(workspaces.candidates(), &cfg.allow_repos);
+    let _ = spool.refresh_routes(&candidates);
     let mut lanes: Vec<Lane> = spool
         .routes()
         .into_iter()
@@ -1031,16 +1237,12 @@ fn one_batch(
     // Once the budget is at its floor, send one record per request. The next
     // refusal then names the record itself rather than the batch around it,
     // which is the only way a route with an unsendable line keeps moving.
-    let max_records = if lane.budget <= MIN_PAYLOAD_BUDGET {
-        1
-    } else {
-        cfg.batch
-    };
-    let batch = match spool.peek_batch(&lane.route, max_records, lane.budget) {
+    let max_records = upload_record_limit(cfg.batch, lane.budget);
+    let batch = match spool.peek_delivery_batch(&lane.route, max_records, lane.budget) {
         Ok(batch) => batch,
         Err(_) => return Turn::Stop(log::Tone::Error, "A queued file is unreadable".to_string()),
     };
-    if batch.is_empty() {
+    if batch.records.is_empty() {
         return Turn::Empty;
     }
 
@@ -1066,33 +1268,58 @@ fn one_batch(
         let _ = spool.pin_org(&lane.route, &org);
     }
 
-    match uploader::post_batch(&cfg.device_id, &lane.route, &api_key, &org, &batch) {
+    match uploader::post_batch(&cfg.device_id, &lane.route, &api_key, &org, &batch.records) {
         uploader::Upload::Ok => {
-            if spool.drop_front(&lane.route, batch.len()).is_err() {
+            if spool
+                .drop_delivery_front(&lane.route, batch.kind, batch.records.len())
+                .is_err()
+            {
                 return Turn::Stop(
                     log::Tone::Error,
                     "Send worked, local delete failed".to_string(),
                 );
             }
             let mut by_tool: BTreeMap<String, usize> = BTreeMap::new();
-            for record in &batch {
+            for record in &batch.records {
                 *by_tool.entry(record.tool.clone()).or_default() += 1;
             }
             Turn::Sent(by_tool)
         }
         uploader::Upload::TooLarge(reason) => {
-            if batch.len() > 1 {
+            if batch.records.len() > 1 {
                 return Turn::Smaller;
             }
             // A single record the server refuses at any size. Park it, or the
             // whole customer queue stops behind one line.
-            match spool.quarantine_front(&lane.route) {
+            match spool.quarantine_front(&lane.route, batch.kind) {
                 Ok(()) => Turn::Parked(format!("One record was too big to send · {reason}")),
                 Err(_) => Turn::Stop(log::Tone::Error, reason),
             }
         }
+        uploader::Upload::Backpressure {
+            reason,
+            retry_after,
+        } => {
+            if batch.records.len() > 1 && lane.budget > MIN_PAYLOAD_BUDGET {
+                // Khotan is reachable but struggling with this request size.
+                // A short pause plus the existing binary search on payload
+                // size makes progress without hammering the endpoint.
+                std::thread::sleep(retry_after.unwrap_or(Duration::from_millis(500)));
+                Turn::Smaller
+            } else {
+                Turn::Stop(log::Tone::Warning, reason)
+            }
+        }
         uploader::Upload::Retry(reason) => Turn::Stop(log::Tone::Warning, reason),
         uploader::Upload::Blocked(reason) => Turn::Stop(log::Tone::Error, reason),
+    }
+}
+
+fn upload_record_limit(configured: usize, byte_budget: usize) -> usize {
+    if byte_budget <= MIN_PAYLOAD_BUDGET {
+        1
+    } else {
+        configured.min(SERVER_RECORD_LIMIT)
     }
 }
 
@@ -1396,6 +1623,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delivery_wakeup_does_not_wait_for_the_retry_timer() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        let started = std::time::Instant::now();
+        assert!(wait_for_delivery(&rx, Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn upload_record_count_never_exceeds_the_ingest_contract() {
+        assert_eq!(upload_record_limit(2_000, 900 * 1024), 200);
+        assert_eq!(upload_record_limit(50, 900 * 1024), 50);
+        assert_eq!(upload_record_limit(2_000, MIN_PAYLOAD_BUDGET), 1);
+    }
+
     /// The bug this replaced: routes were drained one at a time in label order,
     /// so a customer that never emptied kept every later customer at zero.
     #[test]
@@ -1628,7 +1871,7 @@ mod tests {
         let drained = drain(&cfg, &spool, false);
 
         server.join().unwrap();
-        assert_eq!(drained["acme-dead"].by_tool["cursor"], 1);
+        assert_eq!(drained["acme-live"].by_tool["cursor"], 1);
         assert_eq!(spool.pending(), 0, "the stranded record was delivered");
         // The queue now points at the live sibling's file.
         let meta = read_meta(&state, "acme-queue");

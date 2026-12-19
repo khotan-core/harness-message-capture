@@ -57,4 +57,34 @@
       timeout being passed by an oversized body
 - [x] 7.4 Confirm no record is skipped or sent twice by comparing every cursor
       against the records physically left in its file
-- [ ] 7.3 Ship the release and reinstall, per AGENTS.md
+
+## 8. Keep live capture ahead of backlog
+
+- [x] 8.1 Add durable live queue files and cursors per route, sum both pending
+      counts, and read live before backlog without changing FIFO inside either
+- [x] 8.2 Protect spool operations shared by the capture and delivery threads,
+      without holding the lock across a network request
+- [x] 8.3 Refresh a legacy queue's label and credential path from a discovered
+      route with the same identity
+- [x] 8.4 Cover live priority, restart persistence, combined pending counts, and
+      metadata refresh in spool tests
+
+## 9. Separate capture from delivery
+
+- [x] 9.1 Run delivery on an independent worker that wakes after an append and
+      continues retrying without blocking the filesystem watcher
+- [x] 9.2 Read only changed JSONL paths for filesystem events, while startup and
+      periodic reconciliation retain full scans and Devin polling
+- [x] 9.3 Cap an upload at 200 records and honor a valid `Retry-After` value on
+      429 or 5xx before reducing the batch
+- [x] 9.4 Cover targeted capture, the server record cap, worker wakeup, and
+      backpressure delay behavior in tests
+
+## 10. Verify and release
+
+- [x] 10.1 `cargo fmt`, `cargo clippy --all-targets`, `cargo test`,
+      `cargo build --release --locked`, and `./dist/smoke-install.sh`
+- [x] 10.2 Stop the local observer, install the release build on a new inode,
+      start it paused, and confirm `kingston` displays as `flowstate-logistics`
+      without changing the combined pending count
+- [ ] 10.3 Ship the release and reinstall, per AGENTS.md

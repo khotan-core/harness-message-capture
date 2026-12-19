@@ -25,6 +25,7 @@ const INGEST_PATH: &str = "/ingest";
 /// uploading at once, so the old 20 second ceiling turned a healthy upload into
 /// `No answer in time` and cost the route the rest of its pass.
 const INGEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_POST_REDIRECTS: usize = 3;
 
 /// The identity check carries no records, so it has no reason to be slow.
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -37,6 +38,12 @@ static VERIFIED: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock:
 pub enum Upload {
     Ok,
     Retry(String),
+    /// The endpoint is alive but cannot accept this load right now. Callers
+    /// may reduce the batch before falling back to a later retry.
+    Backpressure {
+        reason: String,
+        retry_after: Option<Duration>,
+    },
     Blocked(String),
     /// The server refused the body for its size, not for its contents. The
     /// caller should send fewer records rather than give up on the route.
@@ -85,7 +92,9 @@ pub fn resolve_org(route: &RouteRef, api_key: &str) -> OrgOutcome {
                 // A size refusal on a GET says nothing about the batch waiting
                 // behind it, so it must not shrink one.
                 Upload::TooLarge(reason) | Upload::Blocked(reason) => OrgOutcome::Blocked(reason),
-                Upload::Retry(reason) => OrgOutcome::Retry(reason),
+                Upload::Retry(reason) | Upload::Backpressure { reason, .. } => {
+                    OrgOutcome::Retry(reason)
+                }
                 Upload::Ok => OrgOutcome::Blocked("identity check gave no answer".into()),
             };
         }
@@ -141,13 +150,74 @@ pub fn post_batch(
     };
 
     let endpoint = format!("{}{INGEST_PATH}", route.api_url);
-    let resp = ureq::post(&endpoint)
-        .set("x-api-key", api_key)
-        .set("Content-Type", "application/json")
-        .timeout(INGEST_TIMEOUT)
-        .send_string(&body);
+    let resp = post_with_redirects(&route.api_url, &endpoint, api_key, &body);
 
     classify_response(resp, "ingest")
+}
+
+/// Replay a POST only for a 307/308 that stays on the configured origin.
+///
+/// `ureq` deliberately returns a 307/308 response for requests with bodies,
+/// because replaying a body can be unsafe. Khotan ingest is idempotent by
+/// record identity, and Vercel uses a same-origin 308 to move a request between
+/// regions, so this narrow redirect is both required and safe. Redirects that
+/// could leak the API key or transcript body to another origin stay blocked.
+#[allow(clippy::result_large_err)]
+fn post_with_redirects(
+    origin: &str,
+    endpoint: &str,
+    api_key: &str,
+    body: &str,
+) -> Result<ureq::Response, ureq::Error> {
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let mut url = endpoint.to_string();
+    for attempt in 0..=MAX_POST_REDIRECTS {
+        let response = agent
+            .post(&url)
+            .set("x-api-key", api_key)
+            .set("Content-Type", "application/json")
+            .timeout(INGEST_TIMEOUT)
+            .send_string(body);
+        match response {
+            Ok(response)
+                if matches!(response.status(), 307 | 308) && attempt < MAX_POST_REDIRECTS =>
+            {
+                let code = response.status();
+                let Some(location) = response.header("location") else {
+                    return Err(ureq::Error::Status(code, response));
+                };
+                let Some(next) = same_origin_redirect(origin, &url, location) else {
+                    return Err(ureq::Error::Status(code, response));
+                };
+                url = next;
+            }
+            Ok(response) if (300..400).contains(&response.status()) => {
+                return Err(ureq::Error::Status(response.status(), response));
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the redirect loop always returns at its limit")
+}
+
+fn same_origin_redirect(origin: &str, current: &str, location: &str) -> Option<String> {
+    if location.starts_with("//") {
+        return None;
+    }
+    if let Some(path) = location.strip_prefix('/') {
+        return Some(format!("{origin}/{path}"));
+    }
+    if let Some(rest) = location.strip_prefix(origin) {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(location.to_string());
+        }
+        return None;
+    }
+    if location.contains("://") {
+        return None;
+    }
+    let parent = current.rsplit_once('/').map(|(parent, _)| parent)?;
+    Some(format!("{parent}/{location}"))
 }
 
 fn classify_response(response: Result<ureq::Response, ureq::Error>, operation: &str) -> Upload {
@@ -160,9 +230,13 @@ fn classify_response(response: Result<ureq::Response, ureq::Error>, operation: &
 fn classify_error(error: ureq::Error, operation: &str) -> Upload {
     match error {
         ureq::Error::Status(code, response) => {
+            let retry_after = retry_after(&response);
             let detail = describe(operation, code, response);
             if (500..=599).contains(&code) || code == 429 {
-                Upload::Retry(format!("Server error or rate limit · {detail}"))
+                Upload::Backpressure {
+                    reason: format!("Server error or rate limit · {detail}"),
+                    retry_after,
+                }
             } else if code == 413 || reads_as_size_refusal(&detail) {
                 Upload::TooLarge(detail)
             } else {
@@ -173,6 +247,17 @@ fn classify_error(error: ureq::Error, operation: &str) -> Upload {
         }
         error => Upload::Retry(transport_reason(&error)),
     }
+}
+
+/// Integer-seconds form of `Retry-After`. HTTP-date parsing would add weight to
+/// the always-on binary, so an unrecognized value uses the short local delay.
+fn retry_after(response: &ureq::Response) -> Option<Duration> {
+    response
+        .header("retry-after")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|seconds| Duration::from_secs(seconds.min(300)))
 }
 
 /// `ingest 413 · Body exceeded 1mb limit`. The status code and the server's own
@@ -295,12 +380,23 @@ mod tests {
     fn spawn_server(
         responses: Vec<(u16, &'static str)>,
     ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        spawn_server_with_headers(
+            responses
+                .into_iter()
+                .map(|(status, body)| (status, body, Vec::new()))
+                .collect(),
+        )
+    }
+
+    fn spawn_server_with_headers(
+        responses: Vec<(u16, &'static str, Vec<&'static str>)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&requests);
         let handle = thread::spawn(move || {
-            for (status, body) in responses {
+            for (status, body, headers) in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut data = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -331,9 +427,14 @@ mod tests {
                     .unwrap()
                     .push(String::from_utf8_lossy(&data).to_string());
                 let reason = if status == 200 { "OK" } else { "Error" };
+                let headers = if headers.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\r\n", headers.join("\r\n"))
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} {reason}\r\n{headers}Content-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -375,6 +476,69 @@ mod tests {
             .nth(1)
             .unwrap_or("")
             .contains("test-secret-key"));
+        let _ = fs::remove_file(env_path);
+    }
+
+    #[test]
+    fn same_origin_308_replays_the_ingest_post_without_losing_its_body() {
+        let (origin, requests, handle) = spawn_server_with_headers(vec![
+            (308, "", vec!["Location: /ingest"]),
+            (204, "", vec![]),
+        ]);
+        let (route, env_path) = fixture_route(origin, "org-test");
+        assert!(matches!(
+            post_batch("device", &route, "test-secret-key", "org-test", &[record()]),
+            Upload::Ok
+        ));
+        handle.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert!(request.starts_with("POST /ingest "));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("x-api-key: test-secret-key"));
+            assert!(request.contains(r#""organization_id":"org-test""#));
+        }
+        let _ = fs::remove_file(env_path);
+    }
+
+    #[test]
+    fn ingest_redirects_never_leave_the_configured_origin() {
+        assert_eq!(
+            same_origin_redirect(
+                "https://customer.khotan.com",
+                "https://customer.khotan.com/ingest",
+                "/regional-ingest"
+            )
+            .as_deref(),
+            Some("https://customer.khotan.com/regional-ingest")
+        );
+        assert!(same_origin_redirect(
+            "https://customer.khotan.com",
+            "https://customer.khotan.com/ingest",
+            "https://attacker.example/ingest"
+        )
+        .is_none());
+        assert!(same_origin_redirect(
+            "https://customer.khotan.com",
+            "https://customer.khotan.com/ingest",
+            "//attacker.example/ingest"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_post_redirect_that_changes_semantics_does_not_count_as_delivery() {
+        let (origin, requests, handle) =
+            spawn_server_with_headers(vec![(302, "", vec!["Location: /login"])]);
+        let (route, env_path) = fixture_route(origin, "org-test");
+        assert!(matches!(
+            post_batch("device", &route, "test-secret-key", "org-test", &[record()]),
+            Upload::Blocked(_)
+        ));
+        handle.join().unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
         let _ = fs::remove_file(env_path);
     }
 
@@ -423,6 +587,33 @@ mod tests {
             resolve_org(&route, "test-secret-key"),
             OrgOutcome::Retry(_)
         ));
+        handle.join().unwrap();
+        let _ = fs::remove_file(env_path);
+    }
+
+    #[test]
+    fn ingest_server_failure_is_backpressure_for_batch_sizing() {
+        let (origin, _requests, handle) = spawn_server(vec![(500, "{}")]);
+        let (route, env_path) = fixture_route(origin, "org-test");
+        assert!(matches!(
+            post_batch("device", &route, "test-secret-key", "org-test", &[record()]),
+            Upload::Backpressure { .. }
+        ));
+        handle.join().unwrap();
+        let _ = fs::remove_file(env_path);
+    }
+
+    #[test]
+    fn retry_after_seconds_are_carried_with_backpressure() {
+        let (origin, _requests, handle) =
+            spawn_server_with_headers(vec![(429, "{}", vec!["Retry-After: 7"])]);
+        let (route, env_path) = fixture_route(origin, "org-test");
+        match post_batch("device", &route, "test-secret-key", "org-test", &[record()]) {
+            Upload::Backpressure { retry_after, .. } => {
+                assert_eq!(retry_after, Some(Duration::from_secs(7)));
+            }
+            _ => panic!("429 should be backpressure"),
+        }
         handle.join().unwrap();
         let _ = fs::remove_file(env_path);
     }

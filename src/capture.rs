@@ -140,6 +140,35 @@ pub fn collect_new_bounded(
     captured
 }
 
+/// Read only files named by a coalesced filesystem event burst. Devin stays on
+/// the periodic full scan because reading its database changes its own files.
+pub fn collect_changed_bounded(
+    sources: &[Source],
+    changed_paths: &[PathBuf],
+    offsets: &Offsets,
+    workspaces: &WorkspaceIndex,
+    allow_repos: &[String],
+    max_read_per_file: u64,
+) -> Vec<CapturedFile> {
+    let mut captured = Vec::new();
+    for src in sources {
+        for file in src.changed_files(changed_paths) {
+            match read_file(
+                src,
+                &file,
+                offsets,
+                workspaces,
+                allow_repos,
+                max_read_per_file,
+            ) {
+                Ok(Some(result)) => captured.push(result),
+                Ok(None) | Err(_) => continue,
+            }
+        }
+    }
+    captured
+}
+
 struct Routing {
     route: Option<RouteRef>,
     warning: Option<RouteWarning>,

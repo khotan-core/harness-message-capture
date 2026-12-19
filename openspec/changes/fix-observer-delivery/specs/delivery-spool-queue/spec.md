@@ -70,3 +70,31 @@ delivered.
 
 - **WHEN** the front of a queue cannot be parsed
 - **THEN** the read fails and the route reports that a queued file is unreadable
+
+### Requirement: Live records can pass historical backlog
+
+Each route SHALL keep event-driven live records in a durable queue separate from
+historical backlog. Delivery SHALL read the live queue first and SHALL preserve
+FIFO order within each queue.
+
+#### Scenario: Backlog exists when a live record arrives
+
+- **WHEN** a route has historical records waiting and capture appends a live
+  record
+- **THEN** the next batch for that route starts with live records
+
+#### Scenario: The process exits with both queues pending
+
+- **WHEN** the observer starts again
+- **THEN** both queues retain their cursor positions, pending counts, and
+  records without recapturing transcript bytes
+
+### Requirement: Queue metadata follows the matching destination
+
+The observer SHALL refresh a queue's display label and credential path from a
+currently discovered destination with the same key identity.
+
+#### Scenario: A queue carries an old checkout label
+
+- **WHEN** `kingston` and `flowstate-logistics` resolve to the same route identity
+- **THEN** the queue displays `flowstate-logistics` and keeps every pending record

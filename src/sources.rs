@@ -1,5 +1,6 @@
 use crate::config::home;
 use crate::devin;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 /// A watched transcript root for a specific coding agent.
@@ -29,6 +30,26 @@ impl Source {
     /// that folder would wake the observer on its own reads. It is polled.
     pub fn watchable(&self) -> bool {
         self.tool != "devin"
+    }
+
+    /// JSONL files named by one coalesced filesystem event burst. A directory
+    /// event scans only that new subtree, never every transcript root.
+    pub fn changed_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        if !self.watchable() {
+            return Vec::new();
+        }
+        let mut files = BTreeSet::new();
+        for path in paths.iter().filter(|path| path.starts_with(&self.root)) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+            {
+                files.insert(path.clone());
+            } else if path.is_dir() {
+                files.extend(jsonl_files(path));
+            }
+        }
+        files.into_iter().collect()
     }
 }
 
@@ -77,5 +98,59 @@ fn walk(dir: &PathBuf, depth: usize, out: &mut Vec<PathBuf>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("hmc-source-events-{stamp}"));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn event_paths_do_not_enumerate_unrelated_transcripts() {
+        let root = temp_root();
+        let active = root.join("active.jsonl");
+        let unrelated = root.join("old").join("unrelated.jsonl");
+        fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+        fs::write(&active, "active\n").unwrap();
+        fs::write(&unrelated, "old\n").unwrap();
+        let source = Source {
+            tool: "codex",
+            root: root.clone(),
+        };
+
+        assert_eq!(
+            source.changed_files(std::slice::from_ref(&active)),
+            [active]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_new_directory_event_scans_only_that_subtree() {
+        let root = temp_root();
+        let created = root.join("new-session");
+        let file = created.join("turns.jsonl");
+        fs::create_dir_all(&created).unwrap();
+        fs::write(&file, "turn\n").unwrap();
+        fs::write(root.join("unrelated.jsonl"), "old\n").unwrap();
+        let source = Source {
+            tool: "claude",
+            root: root.clone(),
+        };
+
+        assert_eq!(source.changed_files(&[created]), [file]);
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -47,6 +47,42 @@ transcript lines is not postponed indefinitely by a large backlog.
 - **THEN** the pass ends, the undelivered records stay queued, and the next pass
   resumes them
 
+### Requirement: Delivery does not block transcript capture
+
+The observer SHALL keep filesystem capture responsive while delivery requests
+are in flight. A delivery pass SHALL run independently from the filesystem
+watcher and SHALL wake when capture appends records.
+
+#### Scenario: A slow backlog request is in flight
+
+- **WHEN** an agent appends a transcript line while a backlog upload is waiting
+  for Khotan
+- **THEN** the observer reads and durably queues that line without waiting for
+  the request to finish
+
+#### Scenario: No queue was pending
+
+- **WHEN** capture appends a live record while the delivery worker is idle
+- **THEN** the worker wakes without waiting for the periodic full scan
+
+### Requirement: Filesystem events use targeted capture
+
+The observer SHALL read JSONL paths named by filesystem events instead of
+enumerating every transcript file for each event. It SHALL retain periodic full
+scans for startup, missed events, and sources that cannot be watched.
+
+#### Scenario: One active transcript changes
+
+- **WHEN** the filesystem watcher reports one JSONL path
+- **THEN** the observer reads that path and does not enumerate unrelated
+  transcript trees for that event
+
+#### Scenario: An event was missed
+
+- **WHEN** the periodic reconciliation reaches a file whose stored offset is
+  behind its length
+- **THEN** the missing records are durably queued as backlog
+
 ### Requirement: Progress is reported while the pass runs
 
 The observer SHALL report what each route has delivered as the pass proceeds,

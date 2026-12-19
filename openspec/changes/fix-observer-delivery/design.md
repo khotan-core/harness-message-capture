@@ -33,12 +33,16 @@ on a crash; API keys are read at send time and must not reach a log.
 - Delivery that does not depend on knowing the endpoint's body limit.
 - Cost per delivered batch that does not grow with the size of the backlog.
 - A pass whose wall-clock is shared across customers rather than claimed by one.
+- Capture a newly appended transcript line while a backlog upload is in flight.
+- Offer newly captured live records before historical backlog on the next route
+  turn, without deleting or rewriting either queue.
 
 **Non-Goals:**
 - Raising per-route throughput. The round trip is the endpoint's; the gain here
   is that five routes run at once and none of them is stuck.
 - Server-side changes. The client adapts to whatever limit it meets.
-- Reordering records. Delivery stays strictly first-in, first-out per route.
+- Parallel requests for one route. A live record can pass backlog, but one route
+  still has only one request in flight.
 
 ## Decisions
 
@@ -49,8 +53,8 @@ budget clears the observed ~1 MiB refusal with room for the request envelope,
 and a size refusal halves the budget and retries. Hard-coding a 1 MiB limit was
 the alternative; it would break silently against any customer whose gateway
 differs, and the halving costs at most a handful of requests to find the real
-one. The record ceiling stays as a secondary bound at 2000 so a burst of very
-small lines cannot build an unbounded request.
+one. The configured preset stays at 2000 for compatibility, while the ingest
+contract caps each request at 200 records as a secondary bound.
 
 **Park an unsendable record instead of stopping.** Once the budget bottoms out,
 requests carry one record, so a further refusal indicts that record and not the
@@ -80,12 +84,42 @@ customer. `std::thread::scope` borrows the route list and the spool without
 queue would drain more smoothly but needs shared mutable state and interleaves
 one route's batches with another's; the barrier at the end of each cycle costs
 the slowest route's round trip and buys a merge point where progress can be
-printed in label order. The 120 second pass budget bounds how long capture waits
-behind delivery.
+printed in label order. The 120 second pass budget bounds how long the delivery
+worker spends in one pass.
 
 **Progress lines start at the second cycle.** The end-of-pass line already
 reports the first cycle, so printing from cycle one would double every line in
 the common case where a pass drains in one go.
+
+**Capture and delivery run independently.** The filesystem watcher owns offset
+advancement and spool appends. A delivery worker owns network requests and wakes
+when capture appends records or its retry timer expires. Sharing one synchronous
+pass was the alternative; its 120 second drain budget made that bound the delay
+before the watcher could inspect another event.
+
+**Filesystem events make a live queue; full scans make backlog.** A watch event
+names the JSONL path that changed, so the observer reads that path only and
+appends its new records to `live.ndjson`. Startup, periodic reconciliation, and
+Devin polling keep using a full scan and append to `records.ndjson`. The live
+queue has its own cursor and is always read first. Both files use the same
+atomic cursor rules. Combining both classes in one file was simpler, but fresh
+records would remain behind every historical record already queued.
+
+**One process-wide spool lock protects cursor updates.** Capture can append while
+delivery waits on the network, but append, peek, cursor advance, and metadata
+refresh must not overwrite each other's cursor state. The lock covers only
+local queue operations. It is released before any HTTP request, so routes still
+upload concurrently.
+
+**The server contract caps records at 200.** The byte budget remains the primary
+bound, and the client applies 200 as the secondary record ceiling. The previous
+2000 preset could build a request that passed the byte budget but failed schema
+validation when records were small.
+
+**Backpressure controls the next attempt.** HTTP 429 and 5xx responses remain
+retryable. The observer waits for a valid `Retry-After` value when present, then
+reduces the batch. Without that header it waits briefly and uses the existing
+halving rule.
 
 ## Risks / Trade-offs
 
@@ -104,6 +138,11 @@ the common case where a pass drains in one go.
   through the same redaction as captured lines, and is clipped to one short line.
 - Concurrent routes multiply outbound requests → One request in flight per
   customer, which is the same per-customer load as before.
+- A live record can arrive during a backlog request → It waits for that one
+  request, then wins the route's next turn. Khotan's bulk ingest path is expected
+  to keep that wait short.
+- Two queue files add state → Both use the same cursor implementation, pending
+  counts sum across them, and an older binary safely ignores `live.ndjson`.
 
 ## Migration Plan
 
@@ -116,4 +155,5 @@ the file is shorter than it recorded. A `batch` preset on disk below the current
 one is raised at load, so an install that was hand-tuned during the outage comes
 back to the preset without anyone editing a config file.
 
-Rollback is the previous binary; nothing on disk has to be undone.
+Rollback is the previous binary. It ignores `live.ndjson`, so roll forward again
+before expecting those records to deliver; no captured record is deleted.
