@@ -216,8 +216,10 @@ impl Offsets {
         let held = std::mem::take(&mut self.files.held);
         let mut bytes = 0;
         for (key, file) in &held {
-            bytes += file.bytes;
-            let end = self.get(key) + file.bytes;
+            // Read where the transcript ends now: lines written since the
+            // last scan belong to the chat being dropped.
+            let end = current_end(key).unwrap_or(file.seen_len).max(self.get(key));
+            bytes += end.saturating_sub(self.get(key));
             self.set(key.clone(), end);
         }
         (held.len(), bytes)
@@ -535,6 +537,39 @@ fn read_devin_db(
     captured
 }
 
+/// Where a held transcript ends now: the byte after its last complete line,
+/// or one past a Devin session's head node.
+fn current_end(key: &str) -> Option<u64> {
+    if let Some((db, session_id)) = key.split_once(".db#") {
+        let db = PathBuf::from(format!("{db}.db"));
+        return devin::sessions(&db)
+            .ok()?
+            .into_iter()
+            .find(|session| session.id == session_id)
+            .map(|session| session.head + 1);
+    }
+    end_of_last_line(Path::new(key)).ok()
+}
+
+/// The offset just past the last newline, read back from the end of the file.
+fn end_of_last_line(path: &Path) -> Result<u64> {
+    const STEP: u64 = 64 * 1024;
+    let mut file = fs::File::open(path)?;
+    let mut end = file.metadata()?.len();
+    let mut chunk = vec![0u8; STEP as usize];
+    while end > 0 {
+        let start = end.saturating_sub(STEP);
+        let len = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk[..len])?;
+        if let Some(at) = chunk[..len].iter().rposition(|&b| b == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 /// Redact a line and cut it to `MAX_LINE_BYTES`. Returns the line and, when it
 /// was cut, the original size in bytes. Redaction sees `REDACT_OVERLAP` bytes
 /// past the cut first, so a secret straddling it is replaced, not split.
@@ -547,13 +582,15 @@ fn scrub_head(head: &[u8], total_len: u64) -> (String, Option<u64>) {
     if total_len as usize <= MAX_LINE_BYTES && head.len() as u64 == total_len {
         return (redact::scrub(&String::from_utf8_lossy(head)), None);
     }
+    // Scrub with the overlap so a secret straddling the cut matches whole,
+    // cut, then scrub again: whatever the cut leaves open at the end goes.
     let window = &head[..head.len().min(MAX_LINE_BYTES + REDACT_OVERLAP)];
-    let scrubbed = redact::scrub(&String::from_utf8_lossy(window));
+    let scrubbed = redact::scrub_cut(&String::from_utf8_lossy(window));
     let mut cut = scrubbed.len().min(MAX_LINE_BYTES);
     while !scrubbed.is_char_boundary(cut) {
         cut -= 1;
     }
-    (scrubbed[..cut].to_string(), Some(total_len))
+    (redact::scrub_cut(&scrubbed[..cut]), Some(total_len))
 }
 
 /// Read on from the end of `head` to the end of a line longer than the read
@@ -682,7 +719,8 @@ fn read_file(
         // A Claude subagent: its parent is the directory above `subagents`.
         context.parent_session_id = Some(provenance.thread_id.clone());
     }
-    apply_codex_lineage(&mut context, &mut provenance, &src.root, offsets);
+    let mut lineage_tried = false;
+    apply_codex_lineage(&mut context, &mut provenance, &src.root, &mut lineage_tried);
     // The session's own folder knows its branch; the matched workspace may be
     // the primary checkout of a linked worktree on another branch.
     let git_for = |context: &SessionContext| {
@@ -703,7 +741,7 @@ fn read_file(
     for (start, raw, total) in lines {
         let raw_text = String::from_utf8_lossy(&raw);
         context.observe(src.tool, &raw_text);
-        apply_codex_lineage(&mut context, &mut provenance, &src.root, offsets);
+        apply_codex_lineage(&mut context, &mut provenance, &src.root, &mut lineage_tried);
         if context.cwd != git_cwd {
             git_cwd = context.cwd.clone();
             git = git_for(&context);
@@ -762,13 +800,16 @@ fn apply_codex_lineage(
     context: &mut SessionContext,
     provenance: &mut Provenance,
     root: &Path,
-    offsets: &Offsets,
+    tried: &mut bool,
 ) {
     if context.parent_ref.is_none() {
         return;
     }
-    if context.parent_session_id.is_none() {
-        link_codex_parent(context, root, offsets);
+    // Look again on a later read until the whole chain is on disk, but at
+    // most once per read: the search walks the sessions folder.
+    if !context.lineage_resolved && !*tried {
+        *tried = true;
+        link_codex_parent(context, root);
     }
     if let Some(parent) = &context.parent_session_id {
         provenance.agent_role = "subagent".to_string();
@@ -776,33 +817,71 @@ fn apply_codex_lineage(
     }
 }
 
+/// Codex names a session file `rollout-<time>-<thread id>.jsonl`.
+fn find_codex_session(root: &Path, thread_id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{thread_id}.jsonl");
+    crate::sources::jsonl_files(&root.to_path_buf())
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(&suffix))
+}
+
+fn session_stem(path: &Path) -> Option<String> {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+}
+
+/// The parent id a Codex session names on its first line, if any.
+fn codex_parent_of(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let first = first_line(&mut file).ok()??;
+    let mut context = SessionContext::default();
+    context.observe("codex", &String::from_utf8_lossy(&first));
+    context.parent_ref
+}
+
 /// Resolve a Codex parent thread id to the parent's own session id (its file
-/// stem) and root thread. Codex names a session file
-/// `rollout-<time>-<thread id>.jsonl`, so the parent is found by suffix.
-fn link_codex_parent(context: &mut SessionContext, root: &Path, offsets: &Offsets) {
+/// stem) and the root thread, read from each ancestor's first line. Reading
+/// the files, not saved progress, gets the root right even when a nested
+/// subagent and its parent are first seen in the same pass.
+fn link_codex_parent(context: &mut SessionContext, root: &Path) {
     let Some(parent_ref) = context.parent_ref.clone() else {
         return;
     };
-    let suffix = format!("-{parent_ref}.jsonl");
-    let parent = crate::sources::jsonl_files(&root.to_path_buf())
-        .into_iter()
-        .find(|path| path.to_string_lossy().ends_with(&suffix));
-    let Some(parent) = parent else {
-        // Not on disk (yet). Send the raw id so the link still exists.
+    let Some(parent) = find_codex_session(root, &parent_ref) else {
+        // Not on disk yet. Send the raw id so the link still exists, and
+        // look again on a later read.
         context.parent_session_id = Some(parent_ref.clone());
         context.thread_id = Some(parent_ref);
+        context.lineage_resolved = false;
         return;
     };
-    let stem = parent
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or(parent_ref);
-    let grand = offsets
-        .context(&parent.to_string_lossy())
-        .and_then(|parent| parent.thread_id.clone());
-    context.thread_id = Some(grand.unwrap_or_else(|| stem.clone()));
+    let stem = session_stem(&parent).unwrap_or_else(|| parent_ref.clone());
+    let mut thread = stem.clone();
+    let mut resolved = true;
+    let mut current = parent;
+    for _ in 0..MAX_CODEX_DEPTH {
+        let Some(up) = codex_parent_of(&current) else {
+            break;
+        };
+        match find_codex_session(root, &up) {
+            Some(path) => {
+                thread = session_stem(&path).unwrap_or(up);
+                current = path;
+            }
+            None => {
+                thread = up;
+                resolved = false;
+                break;
+            }
+        }
+    }
     context.parent_session_id = Some(stem);
+    context.thread_id = Some(thread);
+    context.lineage_resolved = resolved;
 }
+
+/// How many Codex ancestors to follow before giving up on a cycle.
+const MAX_CODEX_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Provenance {
@@ -1024,8 +1103,79 @@ mod tests {
         let mut offsets = Offsets::empty_at(&temp.join("state"));
         let held = collect_new(&[source], &offsets, &WorkspaceIndex::default(), &[]);
         offsets.hold(&held[0]);
-        assert_eq!(offsets.discard_held(), (1, 6));
-        assert_eq!(offsets.get(&transcript.to_string_lossy()), 6);
+        // Lines written after the scan are part of the chat being dropped; a
+        // half-written line is left for the next read.
+        fs::write(&transcript, "{}\n{}\n{}\n{\"partial").unwrap();
+        assert_eq!(offsets.discard_held(), (1, 9));
+        assert_eq!(offsets.get(&transcript.to_string_lossy()), 9);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn nested_and_orphaned_codex_subagents_find_their_root() {
+        let temp = temp_dir("codex-nested");
+        let workspace = temp.join("customer");
+        git_repo(&workspace, "main", SHA);
+        env_file(&workspace);
+        let root = temp.join("codex-sessions");
+        let day = root.join("2026/12/25");
+        fs::create_dir_all(&day).unwrap();
+        let meta = |id: &str, parent: Option<&str>| {
+            let source = parent.map_or("\"cli\"".to_string(), |parent| {
+                format!(r#"{{"subagent":{{"thread_spawn":{{"parent_thread_id":"{parent}"}}}}}}"#)
+            });
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{}","source":{source}}}}}"#,
+                workspace.display()
+            ) + "\n"
+        };
+        let file = |id: &str| day.join(format!("rollout-2026-12-25T10-00-00-{id}.jsonl"));
+        let stem = |id: &str| format!("rollout-2026-12-25T10-00-00-{id}");
+        // Root, child and grandchild all first seen in one pass.
+        fs::write(file("root"), meta("root", None)).unwrap();
+        fs::write(file("kid"), meta("kid", Some("root"))).unwrap();
+        fs::write(file("grandkid"), meta("grandkid", Some("kid"))).unwrap();
+        // An orphan whose parent is not on disk yet.
+        fs::write(file("orphan"), meta("orphan", Some("late"))).unwrap();
+        let source = Source {
+            tool: "codex",
+            root: root.clone(),
+        };
+        let workspaces = WorkspaceIndex::from_candidates(vec![workspace.clone()]);
+        let allow = ["customer".to_string()];
+        let mut offsets = Offsets::empty_at(&temp.join("state"));
+        let got = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        let record = |files: &[CapturedFile], id: &str| {
+            files
+                .iter()
+                .find(|f| f.offset_key.ends_with(&format!("-{id}.jsonl")))
+                .map(|f| f.records[0].clone())
+                .unwrap()
+        };
+        let grandkid = record(&got, "grandkid");
+        assert_eq!(grandkid.parent_session_id, Some(stem("kid")));
+        assert_eq!(
+            grandkid.thread_id,
+            Some(stem("root")),
+            "the root, not the parent"
+        );
+        let orphan = record(&got, "orphan");
+        assert_eq!(orphan.parent_session_id.as_deref(), Some("late"));
+        for file in &got {
+            offsets.commit(file);
+        }
+
+        // The parent arrives, then the orphan writes again: it is relinked.
+        fs::write(file("late"), meta("late", None)).unwrap();
+        fs::write(
+            file("orphan"),
+            meta("orphan", Some("late")) + "{\"type\":\"event_msg\"}\n",
+        )
+        .unwrap();
+        let later = collect_new(&[source], &offsets, &workspaces, &allow);
+        let orphan = record(&later, "orphan");
+        assert_eq!(orphan.parent_session_id, Some(stem("late")));
+        assert_eq!(orphan.thread_id, Some(stem("late")));
         let _ = fs::remove_dir_all(temp);
     }
 

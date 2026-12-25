@@ -31,6 +31,9 @@ pub struct SessionContext {
     /// Raw parent id from a Codex `session_meta`, kept until its file is found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_ref: Option<String>,
+    /// Set once a Codex parent and root are both found on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lineage_resolved: bool,
     /// Set once the first line of a Codex file has been read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bootstrapped: bool,
@@ -192,20 +195,19 @@ fn slug(raw: &str) -> Option<String> {
 pub fn sanitize_remote(remote: &str) -> String {
     let remote = remote.trim();
     if let Some((scheme, rest)) = remote.split_once("://") {
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
+        // Userinfo ends at the last `@`, so a password holding a `/` cannot
+        // pass for the path. A path holding an `@` loses more than it should,
+        // which is the safe way to be wrong.
+        let (userinfo, after) = match rest.rfind('@') {
+            Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+            None => (None, rest),
         };
-        let host = authority.rsplit('@').next().unwrap_or(authority);
         // Keep an SSH user (`ssh://git@host`); drop any HTTP user and token.
         let keep_user = scheme.starts_with("ssh")
-            && authority
-                .split_once('@')
-                .is_some_and(|(user, _)| !user.contains(':'));
-        return if keep_user {
-            format!("{scheme}://{authority}{path}")
-        } else {
-            format!("{scheme}://{host}{path}")
+            && userinfo.is_some_and(|user| !user.contains(':') && !user.contains('/'));
+        return match (keep_user, userinfo) {
+            (true, Some(user)) => format!("{scheme}://{user}@{after}"),
+            _ => format!("{scheme}://{after}"),
         };
     }
     remote.to_string()
@@ -338,6 +340,16 @@ pub fn merge_git(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_password_with_a_slash_is_still_stripped() {
+        let remote = super::sanitize_remote("https://bot:pa/ss@github.com/acme/repo.git");
+        assert_eq!(remote, "https://github.com/acme/repo.git");
+        assert_eq!(
+            super::sanitize_remote("ssh://git@github.com/acme/repo.git"),
+            "ssh://git@github.com/acme/repo.git"
+        );
+    }
+
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 

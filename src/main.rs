@@ -1053,6 +1053,9 @@ fn scan_with_workspaces(
                     repo_entry(&mut repos, &route.label, Some(file.tool)).captured +=
                         file.records.len();
                     health::note_captured(file.tool, file.records.len());
+                    if file.truncated > 0 {
+                        health::note_truncated(file.truncated);
+                    }
                     offsets.commit(&file);
                     offsets_changed = true;
                 }
@@ -1077,9 +1080,6 @@ fn scan_with_workspaces(
                     offsets_changed = true;
                 }
             }
-        }
-        if file.truncated > 0 {
-            health::note_truncated(file.truncated);
         }
     }
     if offsets_changed && offsets.save().is_err() {
