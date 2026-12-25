@@ -55,11 +55,13 @@ fn open_tail() -> &'static Vec<Regex> {
     OPEN_TAIL.get_or_init(|| {
         [
             r#"(?i)\\?["']?[A-Z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd)[A-Z0-9_.-]*\\?["']?\s*[:=]\s*\\?["'][^"'\r\n]*\z"#,
-            r"eyJ[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]*){0,2}\z",
+            r"\beyJ[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]*){0,2}\z",
             r#"(?:postgres|postgresql|redis|mongodb|mysql|amqp)://[^\s"']*\z"#,
             // A token cut short of the length its full pattern needs.
-            r"(?:mk_(?:live|test)_|sk-ant-|sk-|(?:sk|rk)_live_|AKIA|gh[pousr]_|xox[baprs]-|hf_|npm_|pypi-|AIza)[A-Za-z0-9_\-]*\z",
-            r"[Bb]earer\s*[A-Za-z0-9._\-]*\z",
+            r"(?:mk_(?:live|test)_|sk-ant-|(?:sk|rk)_live_|gh[pousr]_|xox[baprs]-|pypi-|AIza)[A-Za-z0-9_\-]*\z",
+            // Short prefixes that also end ordinary words (`task-`) need a word start.
+            r"\b(?:sk-|AKIA|hf_|npm_)[A-Za-z0-9_\-]*\z",
+            r"\b[Bb]earer\s*[A-Za-z0-9._\-]*\z",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("open tail pattern"))
@@ -224,7 +226,19 @@ mod tests {
                 assert!(!output.contains(secret), "{head} -> {output}");
             }
         }
-        assert_eq!(scrub_cut("plain prose that ends"), "plain prose that ends");
+        for prose in [
+            "plain prose that ends",
+            "a long running task-",
+            "a sharp_",
+            "bearer",
+        ] {
+            let expected = if prose == "bearer" {
+                "[REDACTED]"
+            } else {
+                prose
+            };
+            assert_eq!(scrub_cut(prose), expected, "{prose}");
+        }
     }
 
     #[test]
