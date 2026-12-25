@@ -207,9 +207,22 @@ pub mod tests {
         )
     }
 
+    /// Feed SQL on stdin. Linux caps one argument at 128 KiB, and long-line
+    /// fixtures are larger.
     fn run_sql(db: &Path, sql: &str) {
-        let status = Command::new(SQLITE).arg(db).arg(sql).status().unwrap();
-        assert!(status.success());
+        use std::io::Write;
+        let mut child = Command::new(SQLITE)
+            .arg(db)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     fn temp_dir(name: &str) -> PathBuf {
