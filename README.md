@@ -137,7 +137,7 @@ continues the same durable backlog over more passes.
 Running in the foreground shows what it's doing:
 
 ```
-  khotan-observer  0.1.31
+  khotan-observer  0.1.32
 
     Sources    claude, codex, cursor
     Allow      podium-automation, chief-nutrition · 2 ready
