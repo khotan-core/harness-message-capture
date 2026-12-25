@@ -57,6 +57,9 @@ fn open_tail() -> &'static Vec<Regex> {
             r#"(?i)\\?["']?[A-Z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd)[A-Z0-9_.-]*\\?["']?\s*[:=]\s*\\?["'][^"'\r\n]*\z"#,
             r"eyJ[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]*){0,2}\z",
             r#"(?:postgres|postgresql|redis|mongodb|mysql|amqp)://[^\s"']*\z"#,
+            // A token cut short of the length its full pattern needs.
+            r"(?:mk_(?:live|test)_|sk-ant-|sk-|(?:sk|rk)_live_|AKIA|gh[pousr]_|xox[baprs]-|hf_|npm_|pypi-|AIza)[A-Za-z0-9_\-]*\z",
+            r"[Bb]earer\s*[A-Za-z0-9._\-]*\z",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("open tail pattern"))
@@ -214,9 +217,10 @@ mod tests {
             r#"{"text":"export API_KEY=\"abcdefghij"#,
             "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkw",
             "DATABASE_URL=postgresql://admin:hunter2",
+            "the token is ghp_abcdefgh",
         ] {
             let output = scrub_cut(head);
-            for secret in ["abcdefghij", "eyJzdWIi", "hunter2"] {
+            for secret in ["abcdefghij", "eyJzdWIi", "hunter2", "ghp_abcdefgh"] {
                 assert!(!output.contains(secret), "{head} -> {output}");
             }
         }

@@ -250,14 +250,18 @@ pub fn git_info(workspace: &Path) -> GitInfo {
     }
 }
 
-fn git_dir(workspace: &Path) -> Option<PathBuf> {
-    let dot = workspace.join(".git");
-    if dot.is_dir() {
-        return Some(dot);
-    }
-    let pointer = fs::read_to_string(&dot).ok()?;
-    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-    Some(resolve(workspace, target))
+/// The git directory of the checkout holding `path`, which may be any folder
+/// inside it: a session can start in, or move to, a subdirectory.
+fn git_dir(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|dir| {
+        let dot = dir.join(".git");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+        let pointer = fs::read_to_string(&dot).ok()?;
+        let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+        Some(resolve(dir, target))
+    })
 }
 
 fn resolve(base: &Path, rel: &str) -> PathBuf {
@@ -340,6 +344,27 @@ pub fn merge_git(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_subdirectory_reads_its_checkout() {
+        let dir = std::env::temp_dir().join(format!("hmc-subdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+        fs::create_dir_all(dir.join("apps/web")).unwrap();
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            dir.join(".git/refs/heads/main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let info = super::git_info(&dir.join("apps/web"));
+        assert_eq!(info.branch.as_deref(), Some("main"));
+        assert_eq!(
+            info.commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_password_with_a_slash_is_still_stripped() {
         let remote = super::sanitize_remote("https://bot:pa/ss@github.com/acme/repo.git");

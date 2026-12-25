@@ -21,10 +21,6 @@ const TEST_MAX_READ_PER_FILE: u64 = 4 * 1024 * 1024;
 /// budget (256 KiB) after JSON escaping, and never parks in quarantine.
 pub const MAX_LINE_BYTES: usize = 128 * 1024;
 
-/// Bytes past the cut that redaction still sees, so a secret that straddles
-/// the cut is replaced whole before the tail is dropped.
-const REDACT_OVERLAP: usize = 512;
-
 /// Chunk size when reading on to the end of a line longer than the read budget.
 const LONG_LINE_CHUNK: usize = 1024 * 1024;
 
@@ -571,8 +567,8 @@ fn end_of_last_line(path: &Path) -> Result<u64> {
 }
 
 /// Redact a line and cut it to `MAX_LINE_BYTES`. Returns the line and, when it
-/// was cut, the original size in bytes. Redaction sees `REDACT_OVERLAP` bytes
-/// past the cut first, so a secret straddling it is replaced, not split.
+/// was cut, the original size in bytes. A secret straddling the cut is
+/// redacted from what is left of it.
 fn scrub_bounded(raw: &[u8]) -> (String, Option<u64>) {
     scrub_head(raw, raw.len() as u64)
 }
@@ -582,22 +578,29 @@ fn scrub_head(head: &[u8], total_len: u64) -> (String, Option<u64>) {
     if total_len as usize <= MAX_LINE_BYTES && head.len() as u64 == total_len {
         return (redact::scrub(&String::from_utf8_lossy(head)), None);
     }
-    // Scrub with the overlap so a secret straddling the cut matches whole,
-    // cut, then scrub again: whatever the cut leaves open at the end goes.
-    let window = &head[..head.len().min(MAX_LINE_BYTES + REDACT_OVERLAP)];
-    let scrubbed = redact::scrub_cut(&String::from_utf8_lossy(window));
-    let mut cut = scrubbed.len().min(MAX_LINE_BYTES);
-    while !scrubbed.is_char_boundary(cut) {
+    // Send only bytes from before the cut, so nothing past it can slip in
+    // when a redaction shortens the text. A secret the cut splits cannot
+    // match its full pattern; `scrub_cut` takes whatever is left open.
+    let mut cut = head.len().min(MAX_LINE_BYTES);
+    while cut > 0 && !is_utf8_start(head.get(cut).copied()) {
         cut -= 1;
     }
-    (redact::scrub_cut(&scrubbed[..cut]), Some(total_len))
+    (
+        redact::scrub_cut(&String::from_utf8_lossy(&head[..cut])),
+        Some(total_len),
+    )
+}
+
+/// Whether a cut before this byte keeps whole UTF-8 characters.
+fn is_utf8_start(byte: Option<u8>) -> bool {
+    byte.is_none_or(|byte| byte & 0b1100_0000 != 0b1000_0000)
 }
 
 /// Read on from the end of `head` to the end of a line longer than the read
 /// budget, keeping only enough of it to send. Returns the head and the line's
 /// full length, or `None` when the line is still being written.
 fn read_long_line(file: &mut fs::File, mut head: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
-    let keep = MAX_LINE_BYTES + REDACT_OVERLAP;
+    let keep = MAX_LINE_BYTES;
     let mut total = head.len() as u64;
     head.truncate(keep);
     let mut chunk = vec![0u8; LONG_LINE_CHUNK];
@@ -859,13 +862,21 @@ fn link_codex_parent(context: &mut SessionContext, root: &Path) {
     let mut thread = stem.clone();
     let mut resolved = true;
     let mut current = parent;
-    for _ in 0..MAX_CODEX_DEPTH {
-        let Some(up) = codex_parent_of(&current) else {
+    let mut seen = vec![current.clone()];
+    while let Some(up) = codex_parent_of(&current) {
+        // Too deep or a cycle: keep the best root found and look again later.
+        if seen.len() > MAX_CODEX_DEPTH {
+            resolved = false;
             break;
-        };
+        }
         match find_codex_session(root, &up) {
+            Some(path) if seen.contains(&path) => {
+                resolved = false;
+                break;
+            }
             Some(path) => {
                 thread = session_stem(&path).unwrap_or(up);
+                seen.push(path.clone());
                 current = path;
             }
             None => {
@@ -1257,6 +1268,19 @@ mod tests {
             !scrubbed.contains("khk_live_abcdef"),
             "no fragment of the key survives"
         );
+
+        // A shortening redaction before the cut must not pull later bytes in.
+        let mut line = "password=\"x\" ".repeat(2000).into_bytes();
+        line.extend("a".repeat(MAX_LINE_BYTES - line.len() - 8).bytes());
+        line.extend_from_slice(b"ghp_abcdefghijklmnopqrstuvwxyz0123456789 tail");
+        let (scrubbed, cut) = scrub_bounded(&line);
+        assert!(cut.is_some());
+        assert!(
+            !scrubbed.contains("ghp_"),
+            "{}",
+            &scrubbed[scrubbed.len() - 40..]
+        );
+        assert!(!scrubbed.contains("tail"));
     }
 
     #[test]

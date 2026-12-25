@@ -233,8 +233,9 @@ chat is gone with it.
 
 ### Long lines
 
-A line longer than 128 KB is cut to 128 KB after redaction and sent with
-`line_truncated: true` and its original `line_bytes`. A line longer than the
+A line longer than 128 KB is cut to 128 KB, redacted, and sent with
+`line_truncated: true` and its original `line_bytes`. A secret the cut splits
+is redacted, not sent in part. A line longer than the
 per-pass read budget is read to its end in 1 MB steps, so no line stops its file.
 
 ### Health reports
