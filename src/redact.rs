@@ -55,13 +55,15 @@ fn open_tail() -> &'static Vec<Regex> {
     OPEN_TAIL.get_or_init(|| {
         [
             r#"(?i)\\?["']?[A-Z0-9_.-]*(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd)[A-Z0-9_.-]*\\?["']?\s*[:=]\s*\\?["'][^"'\r\n]*\z"#,
-            r"\beyJ[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]*){0,2}\z",
+            r"(?P<keep>\A|[^A-Za-z0-9_\\]|\\[nrtbf/\\]|\\u[0-9A-Fa-f]{4})eyJ[A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]*){0,2}\z",
             r#"(?:postgres|postgresql|redis|mongodb|mysql|amqp)://[^\s"']*\z"#,
             // A token cut short of the length its full pattern needs.
             r"(?:mk_(?:live|test)_|sk-ant-|(?:sk|rk)_live_|gh[pousr]_|xox[baprs]-|pypi-|AIza)[A-Za-z0-9_\-]*\z",
-            // Short prefixes that also end ordinary words (`task-`) need a word start.
-            r"\b(?:sk-|AKIA|hf_|npm_)[A-Za-z0-9_\-]*\z",
-            r"\b[Bb]earer\s*[A-Za-z0-9._\-]*\z",
+            // Short prefixes that also end ordinary words (`task-`) need a word
+            // start: the text's start, a non-word character, or a JSON escape
+            // such as `\n`, whose letter would otherwise look like a word.
+            r"(?P<keep>\A|[^A-Za-z0-9_\\]|\\[nrtbf/\\]|\\u[0-9A-Fa-f]{4})(?:sk-|AKIA|hf_|npm_)[A-Za-z0-9_\-]*\z",
+            r"(?P<keep>\A|[^A-Za-z0-9_\\]|\\[nrtbf/\\]|\\u[0-9A-Fa-f]{4})[Bb]earer\s*[A-Za-z0-9._\-]*\z",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).expect("open tail pattern"))
@@ -71,11 +73,12 @@ fn open_tail() -> &'static Vec<Regex> {
 
 /// Scrub the head of a line that is cut after this. A secret the cut splits
 /// cannot match a full pattern, so whatever is left open at the end goes too.
+/// A pattern's `keep` group is the boundary before the secret, kept as text.
 pub fn scrub_cut(head: &str) -> String {
     let mut out = scrub_text(head);
     for re in open_tail() {
         if re.is_match(&out) {
-            out = re.replace(&out, "[REDACTED]").into_owned();
+            out = re.replace(&out, "${keep}[REDACTED]").into_owned();
         }
     }
     out
@@ -220,9 +223,21 @@ mod tests {
             "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkw",
             "DATABASE_URL=postgresql://admin:hunter2",
             "the token is ghp_abcdefgh",
+            r#"{"text":"key on the next line\nsk-abcdefgh"#,
+            r#"{"text":"tab\tAKIAABCD"#,
+            r#"{"text":"\u000ahf_abcdefgh"#,
+            r#"{"text":"auth\nBearer abcdefgh"#,
+            "sk-abcdefgh",
         ] {
             let output = scrub_cut(head);
-            for secret in ["abcdefghij", "eyJzdWIi", "hunter2", "ghp_abcdefgh"] {
+            for secret in [
+                "abcdefghij",
+                "eyJzdWIi",
+                "hunter2",
+                "ghp_abcdefgh",
+                "abcdefgh",
+                "AKIAABCD",
+            ] {
                 assert!(!output.contains(secret), "{head} -> {output}");
             }
         }
