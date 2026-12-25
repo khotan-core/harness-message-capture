@@ -1,7 +1,8 @@
 use crate::config::home;
 use crate::devin;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// A watched transcript root for a specific coding agent.
 #[derive(Debug, Clone)]
@@ -55,22 +56,84 @@ impl Source {
 
 /// Known local transcript locations. Only roots that exist are returned, so an
 /// employee who doesn't use a given tool simply contributes nothing for it.
+/// Claude and Codex also run from custom folders (`CLAUDE_CONFIG_DIR`,
+/// `CODEX_HOME`): those come from the environment, from the config, and from
+/// any `~/.claude*` or `~/.codex*` folder that holds transcripts.
 pub fn discover() -> Vec<Source> {
-    let h = home();
-    let candidates = [
-        ("claude", h.join(".claude").join("projects")),
-        ("codex", h.join(".codex").join("sessions")),
-        ("cursor", h.join(".cursor").join("projects")),
-        (
-            "devin",
-            h.join(".local").join("share").join("devin").join("cli"),
-        ),
-    ];
+    let cfg = crate::config::Config::load().ok();
+    let (claude_dirs, codex_homes) = cfg
+        .map(|cfg| (cfg.claude_config_dirs, cfg.codex_homes))
+        .unwrap_or_default();
+    discover_in(
+        &home(),
+        &env_dir("CLAUDE_CONFIG_DIR"),
+        &env_dir("CODEX_HOME"),
+        &claude_dirs,
+        &codex_homes,
+    )
+}
+
+fn env_dir(var: &str) -> Vec<PathBuf> {
+    std::env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .into_iter()
+        .collect()
+}
+
+fn discover_in(
+    h: &Path,
+    env_claude: &[PathBuf],
+    env_codex: &[PathBuf],
+    cfg_claude: &[PathBuf],
+    cfg_codex: &[PathBuf],
+) -> Vec<Source> {
+    let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
+    let claude_homes = std::iter::once(h.join(".claude"))
+        .chain(dot_dirs(h, ".claude"))
+        .chain(env_claude.iter().cloned())
+        .chain(cfg_claude.iter().cloned());
+    candidates.extend(claude_homes.map(|dir| ("claude", dir.join("projects"))));
+    let codex_homes = std::iter::once(h.join(".codex"))
+        .chain(dot_dirs(h, ".codex"))
+        .chain(env_codex.iter().cloned())
+        .chain(cfg_codex.iter().cloned());
+    candidates.extend(codex_homes.map(|dir| ("codex", dir.join("sessions"))));
+    candidates.push(("cursor", h.join(".cursor").join("projects")));
+    candidates.push((
+        "devin",
+        h.join(".local").join("share").join("devin").join("cli"),
+    ));
+
+    let mut seen = BTreeSet::new();
     candidates
         .into_iter()
         .filter(|(_, p)| p.is_dir())
+        .filter(|(_, p)| seen.insert(fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
         .map(|(tool, root)| Source { tool, root })
         .collect()
+}
+
+/// `~/.claude-work`, `~/.codex-personal`: sibling folders an alternate
+/// profile created. The exact name is the default home and is added apart.
+fn dot_dirs(h: &Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(h) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.len() > prefix.len()
+                && name.starts_with(prefix)
+                && matches!(name.as_bytes()[prefix.len()], b'-' | b'_' | b'.')
+        })
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 /// Recursively collect `*.jsonl` files under a root, depth-limited and without
@@ -115,6 +178,44 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hmc-source-events-{stamp}"));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn finds_custom_claude_and_codex_homes() {
+        let h = temp_root();
+        for dir in [
+            ".claude/projects",
+            ".claude-work/projects",
+            ".claudex/projects",
+            ".codex/sessions",
+            "elsewhere/codex/sessions",
+            "cfg-claude/projects",
+        ] {
+            fs::create_dir_all(h.join(dir)).unwrap();
+        }
+        let found = discover_in(
+            &h,
+            &[],
+            &[h.join("elsewhere/codex")],
+            &[h.join("cfg-claude"), h.join(".claude")],
+            &[],
+        );
+        let roots: Vec<(&str, PathBuf)> = found
+            .iter()
+            .map(|s| (s.tool, s.root.strip_prefix(&h).unwrap().to_path_buf()))
+            .collect();
+        assert_eq!(
+            roots,
+            vec![
+                ("claude", PathBuf::from(".claude/projects")),
+                ("claude", PathBuf::from(".claude-work/projects")),
+                ("claude", PathBuf::from("cfg-claude/projects")),
+                ("codex", PathBuf::from(".codex/sessions")),
+                ("codex", PathBuf::from("elsewhere/codex/sessions")),
+            ],
+            "a duplicate and `.claudex` are not added"
+        );
+        let _ = fs::remove_dir_all(h);
     }
 
     #[test]

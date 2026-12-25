@@ -765,6 +765,7 @@ mod tests {
             seq: None,
             captured_at_ms: 1,
             line: line.into(),
+            ..Default::default()
         }
     }
 

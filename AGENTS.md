@@ -83,7 +83,9 @@ A push to `main` does not publish a binary. Only a `v*` tag does. Never leave `C
 | `src/destination.rs` | Load `env.khotan.local` / `.env.khotan.local` and verify org |
 | `src/capture.rs` | Tail new JSONL bytes; persist offsets |
 | `src/redact.rs` | Client-side secret scrub before spool |
-| `src/record.rs` | Generic captured-line schema (v2: `thread_id`, `agent_role`, `seq`) |
+| `src/record.rs` | Generic captured-line schema (v3: adds `remote`, `branch`, `commit`, `harness`, `parent_session_id`, `line_truncated`, `line_bytes`) |
+| `src/context.rs` | Per-session git context, harness name, and Codex parent from the transcript and the checkout's `.git` files |
+| `src/health.rs` | `health.json` counters and the 15-minute `POST /api/v1/observer/heartbeat` to each allowed org |
 | `src/spool.rs` | Per-route durable local queue |
 | `src/uploader.rs` | `GET /api/v1/me` then `POST /ingest` |
 | `src/agent.rs` | LaunchAgent install, start, stop, logs |
@@ -94,7 +96,7 @@ A push to `main` does not publish a binary. Only a `v*` tag does. Never leave `C
 | `src/log.rs` | Foreground and LaunchAgent log format |
 | `src/update.rs` | Compare this binary to the latest GitHub Release, warn on `run`, and replace `~/.local/bin` via `update` |
 
-Capture path: watch or poll `*.jsonl` → redact → require a complete repo-local destination → respect `allow_repos` → spool → upload. Workspaces without a valid destination are skipped and their offsets advance. Each record carries `thread_id` (the root chat), `agent_role` (`root` or `subagent`), and `seq` (byte offset in the source file).
+Capture path: watch or poll `*.jsonl` → route from the path → hold anything without a route (offset stays, nothing read) → read, redact, cut lines over 128 KB → spool → upload. A held file is sent once its repo is allowed and has a complete destination; `discard-held --yes` gives up on held files deliberately. Each record carries `thread_id` (the root chat), `agent_role` (`root` or `subagent`), `seq` (byte offset in the source file), git context, `harness`, and `parent_session_id` for subagents. The README's capture matrix lists which harnesses supply what; keep it and the end-to-end test `every_harness_arrives_with_git_context_lineage_and_a_heartbeat` in step.
 
 Transcript roots (only if the directory exists):
 
@@ -241,6 +243,7 @@ curl -fsSL https://raw.githubusercontent.com/khotan-core/harness-message-capture
 - Two observers cannot run at once. `src/singleton.rs` holds a process lock. The lock drops when the process exits or crashes.
 - Replacing the installed binary while it runs causes later `zsh: killed` execs. Stop first, then replace via a new inode.
 - An empty `allow_repos` captures nothing. That is intentional.
-- Adding a destination later does not retroactively upload old chats. Offsets already advanced.
+- Adding a destination later uploads chats still on disk, because unroutable files are held, not advanced. Builds before v0.1.31 advanced them, so chats from then are gone.
+- `health.json`, `files.json` (session context and held files), and `offsets.json` live in the state folder. Tests must use `Offsets::empty_at` and never the real state folder; `health.rs` points tests at a temp folder.
 - Records queued for a repo that is no longer allowed stay on disk until `clear-queue --yes`. The observer does not keep retrying them.
 - `NOTES.md` is origin history (Paxel research, prior Bun tool). Do not treat it as current architecture.

@@ -263,6 +263,8 @@ pub struct Activity {
     pub captured: usize,
     pub uploaded: usize,
     pub skipped: usize,
+    /// Bytes waiting in transcripts that have no route yet.
+    pub held_bytes: u64,
     pub queued: usize,
     pub tone: Tone,
     pub means: Option<String>,
@@ -276,6 +278,7 @@ impl Activity {
             captured: 0,
             uploaded: 0,
             skipped: 0,
+            held_bytes: 0,
             queued: 0,
             tone: Tone::Delivery,
             means: None,
@@ -306,12 +309,16 @@ impl Activity {
         self.captured == 0
             && self.uploaded == 0
             && self.skipped == 0
+            && self.held_bytes == 0
             && self.queued == 0
             && self.means.is_none()
     }
 
     fn is_skip_only(&self) -> bool {
-        self.captured == 0 && self.uploaded == 0 && self.queued == 0 && self.skipped > 0
+        self.captured == 0
+            && self.uploaded == 0
+            && self.queued == 0
+            && (self.skipped > 0 || self.held_bytes > 0)
     }
 
     fn render(&self) -> String {
@@ -337,6 +344,13 @@ impl Activity {
                 orange(&self.skipped.to_string()),
             ));
         }
+        if self.held_bytes > 0 {
+            parts.push(format!(
+                "{} {}",
+                "held".if_supports_color(Stderr, |t| t.dimmed()),
+                orange(&human_bytes(self.held_bytes)),
+            ));
+        }
         if self.queued > 0 {
             parts.push(format!(
                 "{} {}",
@@ -348,6 +362,32 @@ impl Activity {
             parts.push(paint(self.tone, &format!("({means})")));
         }
         parts.join("   ")
+    }
+}
+
+/// `42s`, `7m`, `3h`, `2d`.
+pub fn human_age(ms: u128) -> String {
+    let secs = ms / 1000;
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// `812 B`, `14 KB`, `3.2 MB`.
+pub fn human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.0} KB", b / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else {
+        format!("{:.1} GB", b / (KB * KB * KB))
     }
 }
 
@@ -419,6 +459,7 @@ pub fn fold_skips(lines: Vec<Activity>, max_skips: usize) -> Vec<Activity> {
         let extra = rest.len();
         let mut more = Activity::new(format!("+{extra} more"));
         more.skipped = rest.iter().map(|line| line.skipped).sum();
+        more.held_bytes = rest.iter().map(|line| line.held_bytes).sum();
         more.queued = rest.iter().map(|line| line.queued).sum();
         more.tone = Tone::Warning;
         skip_only.push(more);

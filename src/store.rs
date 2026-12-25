@@ -288,6 +288,7 @@ mod tests {
             seq: None,
             captured_at_ms: 1,
             line: line.into(),
+            ..Default::default()
         }
     }
 
@@ -392,6 +393,7 @@ mod tests {
             seq: Some(0),
             captured_at_ms: 1,
             line: r#"{"role":"assistant"}"#.into(),
+            ..Default::default()
         };
         append_batch(&root, "dev1", &[rec]).unwrap();
         let path = root

@@ -1,4 +1,5 @@
 use crate::config::state_dir;
+use crate::context::{self, SessionContext};
 use crate::destination::{self, RouteRef};
 use crate::devin;
 use crate::record::{now_ms, Record, SCHEMA};
@@ -6,6 +7,7 @@ use crate::redact;
 use crate::sources::Source;
 use crate::workspace::WorkspaceIndex;
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -14,27 +16,120 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 const TEST_MAX_READ_PER_FILE: u64 = 4 * 1024 * 1024;
 
-/// Persistent per-file byte offsets so restarts resume instead of re-sending.
+/// Longest line sent whole. A longer line is cut to this many bytes and marked
+/// `line_truncated`, so one huge tool result always fits the smallest upload
+/// budget (256 KiB) after JSON escaping, and never parks in quarantine.
+pub const MAX_LINE_BYTES: usize = 128 * 1024;
+
+/// Bytes past the cut that redaction still sees, so a secret that straddles
+/// the cut is replaced whole before the tail is dropped.
+const REDACT_OVERLAP: usize = 512;
+
+/// Chunk size when reading on to the end of a line longer than the read budget.
+const LONG_LINE_CHUNK: usize = 1024 * 1024;
+
+/// Why a transcript is waiting instead of being sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    NotAllowed,
+    NoDestination,
+    BadDestination,
+    AmbiguousCheckout,
+    NoProject,
+}
+
+impl HoldReason {
+    pub const ALL: [HoldReason; 5] = [
+        HoldReason::NotAllowed,
+        HoldReason::NoDestination,
+        HoldReason::BadDestination,
+        HoldReason::AmbiguousCheckout,
+        HoldReason::NoProject,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            HoldReason::NotAllowed => "not_allowed",
+            HoldReason::NoDestination => "no_destination",
+            HoldReason::BadDestination => "bad_destination",
+            HoldReason::AmbiguousCheckout => "ambiguous_checkout",
+            HoldReason::NoProject => "no_project",
+        }
+    }
+
+    pub fn means(self) -> &'static str {
+        match self {
+            HoldReason::NotAllowed => "Held: repo is not on the allow list",
+            HoldReason::NoDestination => "Held: repo has no env.khotan.local",
+            HoldReason::BadDestination => "Held: dest file missing fields or conflicts",
+            HoldReason::AmbiguousCheckout => "Held: same encoded path matches two checkouts",
+            HoldReason::NoProject => "Held: chat has no project folder",
+        }
+    }
+}
+
+/// A transcript with bytes the observer read past nothing yet, because it has
+/// nowhere to send them. It is read from its offset once it routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldFile {
+    pub tool: String,
+    pub reason: HoldReason,
+    pub label: String,
+    pub since_ms: u128,
+    /// File length when last reported. A pass reports a held file only when it grew.
+    pub seen_len: u64,
+    /// Bytes waiting: file length minus the delivered offset.
+    pub bytes: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct FileState {
+    #[serde(default)]
+    contexts: HashMap<String, SessionContext>,
+    #[serde(default)]
+    held: HashMap<String, HeldFile>,
+}
+
+/// Persistent per-file byte offsets so restarts resume instead of re-sending,
+/// plus each file's session context and hold state.
 pub struct Offsets {
     map: HashMap<String, u64>,
     path: PathBuf,
+    files: FileState,
+    files_path: PathBuf,
 }
 
 impl Offsets {
     pub fn load() -> Offsets {
-        let path = state_dir().join("offsets.json");
+        Offsets::load_at(&state_dir())
+    }
+
+    pub fn load_at(dir: &Path) -> Offsets {
+        let path = dir.join("offsets.json");
         let map = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<HashMap<String, u64>>(&s).ok())
             .unwrap_or_default();
-        Offsets { map, path }
+        let files_path = dir.join("files.json");
+        let files = fs::read_to_string(&files_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<FileState>(&s).ok())
+            .unwrap_or_default();
+        Offsets {
+            map,
+            path,
+            files,
+            files_path,
+        }
     }
 
     pub fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&self.path, serde_json::to_string(&self.map)?)?;
+        write_atomic(&self.path, &serde_json::to_string(&self.map)?)?;
+        write_atomic(&self.files_path, &serde_json::to_string(&self.files)?)?;
         Ok(())
     }
 
@@ -51,10 +146,99 @@ impl Offsets {
         self.map.len()
     }
 
-    /// Record a file's progress once its records are queued or skipped.
+    /// Fresh progress state stored in `dir`, ignoring anything already there.
+    #[cfg(test)]
+    pub fn empty_at(dir: &Path) -> Offsets {
+        Offsets {
+            map: HashMap::new(),
+            path: dir.join("offsets.json"),
+            files: FileState::default(),
+            files_path: dir.join("files.json"),
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.map.keys()
+    }
+
+    pub fn context(&self, key: &str) -> Option<&SessionContext> {
+        self.files.contexts.get(key)
+    }
+
+    pub fn held(&self) -> &HashMap<String, HeldFile> {
+        &self.files.held
+    }
+
+    /// Record a file's progress once its records are queued, or once it is
+    /// deliberately advanced past (a Devin session with only system context).
     pub fn commit(&mut self, file: &CapturedFile) {
         self.set(file.offset_key.clone(), file.next_offset);
+        self.files.held.remove(&file.offset_key);
+        if let Some(context) = &file.context {
+            self.files
+                .contexts
+                .insert(file.offset_key.clone(), context.clone());
+        }
     }
+
+    /// Remember a file that has nowhere to go. Its offset does not move. True
+    /// when the pass should report it: it is new to the hold, or it grew.
+    pub fn hold(&mut self, file: &CapturedFile) -> bool {
+        let Some(hold) = &file.hold else {
+            return false;
+        };
+        let since_ms = self
+            .files
+            .held
+            .get(&file.offset_key)
+            .filter(|held| held.reason == hold.reason)
+            .map(|held| held.since_ms)
+            .unwrap_or_else(now_ms);
+        let previous = self.files.held.insert(
+            file.offset_key.clone(),
+            HeldFile {
+                tool: file.tool.to_string(),
+                reason: hold.reason,
+                label: hold.label.clone(),
+                since_ms,
+                seen_len: hold.file_len,
+                bytes: hold.bytes,
+            },
+        );
+        previous.is_none_or(|previous| {
+            previous.seen_len != hold.file_len || previous.reason != hold.reason
+        })
+    }
+
+    /// Give up on held files deliberately: move their offsets to the end so
+    /// their waiting bytes are never sent. Returns how many files and bytes.
+    pub fn discard_held(&mut self) -> (usize, u64) {
+        let held = std::mem::take(&mut self.files.held);
+        let mut bytes = 0;
+        for (key, file) in &held {
+            bytes += file.bytes;
+            let end = self.get(key) + file.bytes;
+            self.set(key.clone(), end);
+        }
+        (held.len(), bytes)
+    }
+
+    /// Forget held files whose transcript is gone. Devin keys end `#<session>`.
+    pub fn prune_held(&mut self) -> usize {
+        let before = self.files.held.len();
+        self.files.held.retain(|key, _| {
+            let path = key.split_once(".db#").map(|(db, _)| format!("{db}.db"));
+            Path::new(path.as_deref().unwrap_or(key)).exists()
+        });
+        before - self.files.held.len()
+    }
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let staged = path.with_extension("json.new");
+    fs::write(&staged, contents)?;
+    fs::rename(&staged, path)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +262,16 @@ impl RouteWarning {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hold {
+    pub reason: HoldReason,
+    pub label: String,
+    /// Bytes (or Devin nodes) past the delivered offset.
+    pub bytes: u64,
+    /// File length when this pass looked, for change detection.
+    pub file_len: u64,
+}
+
 #[derive(Debug)]
 pub struct CapturedFile {
     pub tool: &'static str,
@@ -88,12 +282,20 @@ pub struct CapturedFile {
     /// session, whose key is `<sessions.db path>#<session id>`.
     pub next_offset: u64,
     pub route_warning: Option<RouteWarning>,
+    /// Set when the file has nowhere to go. Its offset must not move.
+    pub hold: Option<Hold>,
+    /// True only when the caller may advance without a route: a Devin session
+    /// that so far holds nothing but system context.
     pub advance_unrouted: bool,
+    /// Session context after this read, saved with the offset.
+    pub context: Option<SessionContext>,
+    /// Lines cut to `MAX_LINE_BYTES`.
+    pub truncated: usize,
 }
 
 /// Read newly-appended complete lines without mutating offsets. The caller
-/// commits each returned offset only after the records are durably queued, or
-/// intentionally when the workspace has no valid customer destination.
+/// commits each returned offset only after the records are durably queued. A
+/// file with no valid customer destination is held, never advanced.
 #[cfg(test)]
 pub fn collect_new(
     sources: &[Source],
@@ -172,67 +374,42 @@ pub fn collect_changed_bounded(
 struct Routing {
     route: Option<RouteRef>,
     warning: Option<RouteWarning>,
-    advance_unrouted: bool,
+    hold: Option<(HoldReason, String)>,
 }
 
 /// Decide where a transcript's records go. Every source shares these rules.
+/// Anything without a route is held: its offset stays, so adding the repo to
+/// the allow list or adding its env file later delivers what is still on disk.
 fn route_for(
     tool: &str,
     workspace_result: Result<Option<PathBuf>, &'static str>,
     project: &str,
     allow_repos: &[String],
 ) -> Routing {
-    let (route, warning, advance_unrouted) = match workspace_result {
-        Err(_) => (
-            None,
-            Some(RouteWarning::new(
-                project,
-                tool,
-                "Same encoded path matches two checkouts",
-            )),
-            false,
-        ),
+    let held = |reason: HoldReason, label: String| Routing {
+        route: None,
+        warning: Some(RouteWarning::new(label.clone(), tool, reason.means())),
+        hold: Some((reason, label)),
+    };
+    match workspace_result {
+        Err(_) => held(HoldReason::AmbiguousCheckout, project.to_string()),
         Ok(Some(workspace)) if !destination::workspace_allowed(&workspace, allow_repos) => {
             let name = workspace
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| project.to_string());
-            (
-                None,
-                Some(RouteWarning::new(
-                    name,
-                    tool,
-                    "Repo is real, but not on the allow list",
-                )),
-                true,
-            )
+            held(HoldReason::NotAllowed, name)
         }
         Ok(Some(workspace)) => match destination::resolve(&workspace) {
-            Ok(route) => (route, None, true),
-            Err(_) => (
-                None,
-                Some(RouteWarning::new(
-                    project,
-                    tool,
-                    "Repo found, dest file missing fields or conflicts",
-                )),
-                false,
-            ),
+            Ok(Some(route)) => Routing {
+                route: Some(route),
+                warning: None,
+                hold: None,
+            },
+            Ok(None) => held(HoldReason::NoDestination, project.to_string()),
+            Err(_) => held(HoldReason::BadDestination, project.to_string()),
         },
-        Ok(None) => (
-            None,
-            Some(RouteWarning::new(
-                project,
-                tool,
-                "Chat has no project folder",
-            )),
-            true,
-        ),
-    };
-    Routing {
-        route,
-        warning,
-        advance_unrouted,
+        Ok(None) => held(HoldReason::NoProject, project.to_string()),
     }
 }
 
@@ -259,22 +436,6 @@ fn read_devin_db(
         if session.head + 1 < from {
             from = 0;
         }
-        let Ok(nodes) = devin::chain_from(db, &session, from) else {
-            continue;
-        };
-        let Some(next_offset) = nodes.last().map(|node| node.node_id + 1) else {
-            // Only system context so far. Move the cursor without queueing.
-            captured.push(CapturedFile {
-                tool: src.tool,
-                route: None,
-                records: Vec::new(),
-                offset_key: key,
-                next_offset: session.head + 1,
-                route_warning: None,
-                advance_unrouted: true,
-            });
-            continue;
-        };
         let project = session
             .working_directory
             .as_deref()
@@ -287,18 +448,75 @@ fn read_devin_db(
             &project,
             allow_repos,
         );
+        if let Some((reason, label)) = routing.hold {
+            // Nowhere to send it yet: do not read, do not advance.
+            captured.push(CapturedFile {
+                tool: src.tool,
+                route: None,
+                records: Vec::new(),
+                offset_key: key,
+                next_offset: from,
+                route_warning: routing.warning,
+                hold: Some(Hold {
+                    reason,
+                    label,
+                    bytes: session.head + 1 - from,
+                    file_len: session.head + 1,
+                }),
+                advance_unrouted: false,
+                context: None,
+                truncated: 0,
+            });
+            continue;
+        }
+        let Ok(nodes) = devin::chain_from(db, &session, from) else {
+            continue;
+        };
+        let Some(next_offset) = nodes.last().map(|node| node.node_id + 1) else {
+            // Only system context so far. Move the cursor without queueing.
+            captured.push(CapturedFile {
+                tool: src.tool,
+                route: None,
+                records: Vec::new(),
+                offset_key: key,
+                next_offset: session.head + 1,
+                route_warning: None,
+                hold: None,
+                advance_unrouted: true,
+                context: None,
+                truncated: 0,
+            });
+            continue;
+        };
+        let git = session
+            .working_directory
+            .as_deref()
+            .map(context::git_info)
+            .unwrap_or_default();
+        let mut truncated = 0;
         let records = nodes
             .into_iter()
-            .map(|node| Record {
-                schema: SCHEMA.to_string(),
-                tool: src.tool.to_string(),
-                project: project.clone(),
-                session_id: session.id.clone(),
-                thread_id: Some(session.id.clone()),
-                agent_role: Some("root".to_string()),
-                seq: Some(node.node_id),
-                captured_at_ms: now_ms(),
-                line: redact::scrub(&node.message),
+            .map(|node| {
+                let (line, cut) = scrub_bounded(node.message.as_bytes());
+                truncated += usize::from(cut.is_some());
+                Record {
+                    schema: SCHEMA.to_string(),
+                    tool: src.tool.to_string(),
+                    project: project.clone(),
+                    session_id: session.id.clone(),
+                    thread_id: Some(session.id.clone()),
+                    agent_role: Some("root".to_string()),
+                    seq: Some(node.node_id),
+                    captured_at_ms: now_ms(),
+                    line,
+                    remote: git.remote.clone(),
+                    branch: git.branch.clone(),
+                    commit: git.commit.clone(),
+                    harness: context::harness_name("devin", None, None),
+                    parent_session_id: None,
+                    line_truncated: cut.is_some(),
+                    line_bytes: cut,
+                }
             })
             .collect();
         captured.push(CapturedFile {
@@ -308,10 +526,61 @@ fn read_devin_db(
             offset_key: key,
             next_offset,
             route_warning: routing.warning,
-            advance_unrouted: routing.advance_unrouted,
+            hold: None,
+            advance_unrouted: false,
+            context: None,
+            truncated,
         });
     }
     captured
+}
+
+/// Redact a line and cut it to `MAX_LINE_BYTES`. Returns the line and, when it
+/// was cut, the original size in bytes. Redaction sees `REDACT_OVERLAP` bytes
+/// past the cut first, so a secret straddling it is replaced, not split.
+fn scrub_bounded(raw: &[u8]) -> (String, Option<u64>) {
+    scrub_head(raw, raw.len() as u64)
+}
+
+/// Like `scrub_bounded` for a line whose head is all we kept in memory.
+fn scrub_head(head: &[u8], total_len: u64) -> (String, Option<u64>) {
+    if total_len as usize <= MAX_LINE_BYTES && head.len() as u64 == total_len {
+        return (redact::scrub(&String::from_utf8_lossy(head)), None);
+    }
+    let window = &head[..head.len().min(MAX_LINE_BYTES + REDACT_OVERLAP)];
+    let scrubbed = redact::scrub(&String::from_utf8_lossy(window));
+    let mut cut = scrubbed.len().min(MAX_LINE_BYTES);
+    while !scrubbed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (scrubbed[..cut].to_string(), Some(total_len))
+}
+
+/// Read on from the end of `head` to the end of a line longer than the read
+/// budget, keeping only enough of it to send. Returns the head and the line's
+/// full length, or `None` when the line is still being written.
+fn read_long_line(file: &mut fs::File, mut head: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
+    let keep = MAX_LINE_BYTES + REDACT_OVERLAP;
+    let mut total = head.len() as u64;
+    head.truncate(keep);
+    let mut chunk = vec![0u8; LONG_LINE_CHUNK];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let part = &chunk[..n];
+        let end = part.iter().position(|&b| b == b'\n');
+        let used = end.unwrap_or(n);
+        if head.len() < keep {
+            let room = keep - head.len();
+            head.extend_from_slice(&part[..used.min(room)]);
+        }
+        total += used as u64;
+        if end.is_some() {
+            return Ok(Some((head, total)));
+        }
+    }
 }
 
 fn read_file(
@@ -335,47 +604,131 @@ fn read_file(
         return Ok(None);
     }
 
-    let mut f = fs::File::open(file)?;
-    f.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::new();
-    f.take(max_read_per_file).read_to_end(&mut buf)?;
-
-    // Only advance past the last complete (newline-terminated) line.
-    let last_nl = match buf.iter().rposition(|&b| b == b'\n') {
-        Some(p) => p,
-        None => return Ok(None), // no complete line yet
-    };
-
+    // Route from the path alone, before reading a byte. A file with nowhere to
+    // go is held where it is.
     let workspace_result = workspaces.resolve_checked(src.tool, file, &src.root);
     let workspace = workspace_result
         .as_ref()
         .ok()
-        .and_then(|path| path.as_deref());
-    let provenance = provenance(src.tool, file, &src.root, workspace);
+        .and_then(|path| path.as_deref())
+        .map(Path::to_path_buf);
+    let mut provenance = provenance(src.tool, file, &src.root, workspace.as_deref());
     let routing = route_for(src.tool, workspace_result, &provenance.project, allow_repos);
-    let mut records = Vec::new();
-    let complete = &buf[..=last_nl];
-    let mut cursor = 0usize;
-    while cursor < complete.len() {
-        let rest = &complete[cursor..];
-        let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-        let raw = &rest[..line_end];
-        if !raw.is_empty() {
-            let line = String::from_utf8_lossy(raw);
-            let scrubbed = redact::scrub(&line);
-            records.push(Record {
-                schema: SCHEMA.to_string(),
-                tool: src.tool.to_string(),
-                project: provenance.project.clone(),
-                session_id: provenance.session_id.clone(),
-                thread_id: Some(provenance.thread_id.clone()),
-                agent_role: Some(provenance.agent_role.clone()),
-                seq: Some(offset + cursor as u64),
-                captured_at_ms: now_ms(),
-                line: scrubbed,
-            });
+    if let Some((reason, label)) = routing.hold {
+        return Ok(Some(CapturedFile {
+            tool: src.tool,
+            route: None,
+            records: Vec::new(),
+            offset_key: key,
+            next_offset: offset,
+            route_warning: routing.warning,
+            hold: Some(Hold {
+                reason,
+                label,
+                bytes: len - offset,
+                file_len: len,
+            }),
+            advance_unrouted: false,
+            context: None,
+            truncated: 0,
+        }));
+    }
+
+    let mut f = fs::File::open(file)?;
+    let mut context = offsets.context(&key).cloned().unwrap_or_default();
+    if src.tool == "codex" && !context.bootstrapped && offset > 0 {
+        // Codex writes its git block and parent only on line one.
+        if let Some(first) = first_line(&mut f)? {
+            context.observe(src.tool, &String::from_utf8_lossy(&first));
         }
-        cursor += line_end + 1;
+    }
+    context.bootstrapped = true;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    (&mut f).take(max_read_per_file).read_to_end(&mut buf)?;
+
+    // Lines as (start offset within the read, bytes kept, full length).
+    let mut lines: Vec<(usize, Vec<u8>, u64)> = Vec::new();
+    let next_offset = match buf.iter().rposition(|&b| b == b'\n') {
+        Some(last_nl) => {
+            let mut cursor = 0usize;
+            while cursor <= last_nl {
+                let rest = &buf[cursor..=last_nl];
+                let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                let raw = &rest[..line_end];
+                if !raw.is_empty() {
+                    lines.push((cursor, raw.to_vec(), raw.len() as u64));
+                }
+                cursor += line_end + 1;
+            }
+            offset + last_nl as u64 + 1
+        }
+        // A whole read with no newline is one line longer than the budget.
+        // Read on to its end rather than stall the file behind it forever.
+        None if buf.len() as u64 >= max_read_per_file && max_read_per_file > 0 => {
+            match read_long_line(&mut f, buf)? {
+                Some((head, total)) => {
+                    let next = offset + total + 1;
+                    lines.push((0, head, total));
+                    next
+                }
+                None => return Ok(None),
+            }
+        }
+        None => return Ok(None), // no complete line yet
+    };
+
+    if provenance.agent_role == "subagent" {
+        // A Claude subagent: its parent is the directory above `subagents`.
+        context.parent_session_id = Some(provenance.thread_id.clone());
+    }
+    apply_codex_lineage(&mut context, &mut provenance, &src.root, offsets);
+    // The session's own folder knows its branch; the matched workspace may be
+    // the primary checkout of a linked worktree on another branch.
+    let git_for = |context: &SessionContext| {
+        context
+            .cwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|cwd| cwd.is_dir())
+            .or(workspace.as_deref())
+            .map(context::git_info)
+            .unwrap_or_default()
+    };
+    let mut git_cwd = context.cwd.clone();
+    let mut git = git_for(&context);
+
+    let mut records = Vec::new();
+    let mut truncated = 0;
+    for (start, raw, total) in lines {
+        let raw_text = String::from_utf8_lossy(&raw);
+        context.observe(src.tool, &raw_text);
+        apply_codex_lineage(&mut context, &mut provenance, &src.root, offsets);
+        if context.cwd != git_cwd {
+            git_cwd = context.cwd.clone();
+            git = git_for(&context);
+        }
+        let (line, cut) = scrub_head(&raw, total);
+        truncated += usize::from(cut.is_some());
+        let (branch, commit, remote) = context::merge_git(&context, &git);
+        records.push(Record {
+            schema: SCHEMA.to_string(),
+            tool: src.tool.to_string(),
+            project: provenance.project.clone(),
+            session_id: provenance.session_id.clone(),
+            thread_id: Some(provenance.thread_id.clone()),
+            agent_role: Some(provenance.agent_role.clone()),
+            seq: Some(offset + start as u64),
+            captured_at_ms: now_ms(),
+            line,
+            remote,
+            branch,
+            commit,
+            harness: context.harness_name(src.tool),
+            parent_session_id: context.parent_session_id.clone(),
+            line_truncated: cut.is_some(),
+            line_bytes: cut,
+        });
     }
 
     Ok(Some(CapturedFile {
@@ -383,10 +736,72 @@ fn read_file(
         route: routing.route,
         records,
         offset_key: key,
-        next_offset: offset + last_nl as u64 + 1,
+        next_offset,
         route_warning: routing.warning,
-        advance_unrouted: routing.advance_unrouted,
+        hold: None,
+        advance_unrouted: false,
+        context: Some(context),
+        truncated,
     }))
+}
+
+/// The first line of a file, bounded so a corrupt file cannot exhaust memory.
+fn first_line(file: &mut fs::File) -> Result<Option<Vec<u8>>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    file.take(8 * 1024 * 1024).read_to_end(&mut buf)?;
+    Ok(buf
+        .iter()
+        .position(|&b| b == b'\n')
+        .map(|end| buf[..end].to_vec()))
+}
+
+/// Once a Codex `session_meta` names a parent, this file is a subagent whose
+/// thread is its root ancestor's.
+fn apply_codex_lineage(
+    context: &mut SessionContext,
+    provenance: &mut Provenance,
+    root: &Path,
+    offsets: &Offsets,
+) {
+    if context.parent_ref.is_none() {
+        return;
+    }
+    if context.parent_session_id.is_none() {
+        link_codex_parent(context, root, offsets);
+    }
+    if let Some(parent) = &context.parent_session_id {
+        provenance.agent_role = "subagent".to_string();
+        provenance.thread_id = context.thread_id.clone().unwrap_or_else(|| parent.clone());
+    }
+}
+
+/// Resolve a Codex parent thread id to the parent's own session id (its file
+/// stem) and root thread. Codex names a session file
+/// `rollout-<time>-<thread id>.jsonl`, so the parent is found by suffix.
+fn link_codex_parent(context: &mut SessionContext, root: &Path, offsets: &Offsets) {
+    let Some(parent_ref) = context.parent_ref.clone() else {
+        return;
+    };
+    let suffix = format!("-{parent_ref}.jsonl");
+    let parent = crate::sources::jsonl_files(&root.to_path_buf())
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(&suffix));
+    let Some(parent) = parent else {
+        // Not on disk (yet). Send the raw id so the link still exists.
+        context.parent_session_id = Some(parent_ref.clone());
+        context.thread_id = Some(parent_ref);
+        return;
+    };
+    let stem = parent
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or(parent_ref);
+    let grand = offsets
+        .context(&parent.to_string_lossy())
+        .and_then(|parent| parent.thread_id.clone());
+    context.thread_id = Some(grand.unwrap_or_else(|| stem.clone()));
+    context.parent_session_id = Some(stem);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,7 +912,6 @@ pub fn humanize_workspace_slug(slug: &str) -> String {
 mod tests {
     use super::*;
     use crate::workspace::{encoded_path, WorkspaceIndex};
-    use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -510,6 +924,305 @@ mod tests {
         let path = std::env::temp_dir().join(format!("hmc-capture-{name}-{stamp}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    fn git_repo(path: &Path, branch: &str, sha: &str) {
+        let reference = path.join(format!(".git/refs/heads/{branch}"));
+        fs::create_dir_all(reference.parent().unwrap()).unwrap();
+        fs::write(
+            path.join(".git/HEAD"),
+            format!("ref: refs/heads/{branch}\n"),
+        )
+        .unwrap();
+        fs::write(&reference, format!("{sha}\n")).unwrap();
+        fs::write(
+            path.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://bot:secret@github.com/acme/customer.git\n",
+        )
+        .unwrap();
+    }
+
+    fn env_file(path: &Path) {
+        fs::write(
+            path.join("env.khotan.local"),
+            "KHOTAN_API_URL='https://customer.example'\nKHOTAN_API_KEY='fake-key'\nKHOTAN_ORG_ID='org-test'\n",
+        )
+        .unwrap();
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn a_chat_held_for_a_missing_env_file_is_sent_once_the_file_exists() {
+        let temp = temp_dir("held-then-routed");
+        let workspace = temp.join("customer");
+        git_repo(&workspace, "main", SHA);
+        let source_root = temp.join("cursor-projects");
+        let transcript = source_root
+            .join(encoded_path(&workspace, "cursor"))
+            .join("agent-transcripts/session/session.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{\"role\":\"user\",\"n\":1}\n").unwrap();
+        let source = Source {
+            tool: "cursor",
+            root: source_root,
+        };
+        let workspaces = WorkspaceIndex::from_candidates(vec![workspace.clone()]);
+        let allow = ["customer".to_string()];
+        let mut offsets = Offsets::empty_at(&temp.join("state"));
+
+        let held = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        assert_eq!(held.len(), 1);
+        assert_eq!(
+            held[0].hold.as_ref().map(|h| h.reason),
+            Some(HoldReason::NoDestination)
+        );
+        assert!(offsets.hold(&held[0]), "first sighting is reported");
+        assert!(
+            !offsets.hold(&held[0]),
+            "an unchanged held file is not reported again"
+        );
+        assert_eq!(offsets.get(&transcript.to_string_lossy()), 0);
+
+        fs::write(&transcript, "{\"role\":\"user\",\"n\":1}\n{\"n\":2}\n").unwrap();
+        let grown = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        assert!(
+            offsets.hold(&grown[0]),
+            "a held file that grew is reported again"
+        );
+
+        env_file(&workspace);
+        let routed = collect_new(std::slice::from_ref(&source), &offsets, &workspaces, &allow);
+        assert!(routed[0].route.is_some());
+        assert_eq!(
+            routed[0].records.len(),
+            2,
+            "every earlier line is still delivered"
+        );
+        assert_eq!(routed[0].records[0].branch.as_deref(), Some("main"));
+        assert_eq!(routed[0].records[0].commit.as_deref(), Some(SHA));
+        assert_eq!(
+            routed[0].records[0].remote.as_deref(),
+            Some("https://github.com/acme/customer.git")
+        );
+        assert_eq!(routed[0].records[0].harness.as_deref(), Some("cursor"));
+        offsets.commit(&routed[0]);
+        assert!(offsets.held().is_empty());
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn discarding_held_files_moves_their_offsets_to_the_end() {
+        let temp = temp_dir("discard-held");
+        let transcript = temp.join("p/session.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{}\n{}\n").unwrap();
+        let source = Source {
+            tool: "cursor",
+            root: temp.clone(),
+        };
+        let mut offsets = Offsets::empty_at(&temp.join("state"));
+        let held = collect_new(&[source], &offsets, &WorkspaceIndex::default(), &[]);
+        offsets.hold(&held[0]);
+        assert_eq!(offsets.discard_held(), (1, 6));
+        assert_eq!(offsets.get(&transcript.to_string_lossy()), 6);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    fn routed_claude(temp: &Path) -> (PathBuf, Source, WorkspaceIndex) {
+        let workspace = temp.join("customer");
+        git_repo(&workspace, "feat/login", SHA);
+        env_file(&workspace);
+        let root = temp.join("claude-projects");
+        let dir = root.join(encoded_path(&workspace, "claude"));
+        fs::create_dir_all(&dir).unwrap();
+        (
+            dir,
+            Source {
+                tool: "claude",
+                root,
+            },
+            WorkspaceIndex::from_candidates(vec![workspace]),
+        )
+    }
+
+    #[test]
+    fn a_line_longer_than_the_read_budget_is_sent_and_the_file_moves_on() {
+        let temp = temp_dir("long-line");
+        let (dir, source, workspaces) = routed_claude(&temp);
+        let transcript = dir.join("s.jsonl");
+        let long = format!("{{\"pad\":\"{}\"}}", "x".repeat(5000));
+        fs::write(&transcript, format!("{long}\n{{\"n\":2}}\n")).unwrap();
+        let offsets = Offsets::empty_at(&temp.join("state"));
+        let first = collect_new_bounded(
+            std::slice::from_ref(&source),
+            &offsets,
+            &workspaces,
+            &["customer".into()],
+            1024,
+        );
+        assert_eq!(first[0].records.len(), 1);
+        assert_eq!(
+            first[0].records[0].line, long,
+            "under the send limit, so not cut"
+        );
+        assert!(!first[0].records[0].line_truncated);
+        assert_eq!(first[0].next_offset, long.len() as u64 + 1);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn a_huge_line_is_cut_to_the_send_limit_and_marked() {
+        let temp = temp_dir("huge-line");
+        let (dir, source, workspaces) = routed_claude(&temp);
+        let transcript = dir.join("s.jsonl");
+        let huge = format!("{{\"pad\":\"{}\"}}", "y".repeat(3 * MAX_LINE_BYTES));
+        fs::write(&transcript, format!("{huge}\n")).unwrap();
+        let offsets = Offsets::empty_at(&temp.join("state"));
+        for budget in [TEST_MAX_READ_PER_FILE, 4096] {
+            let got = collect_new_bounded(
+                std::slice::from_ref(&source),
+                &offsets,
+                &workspaces,
+                &["customer".into()],
+                budget,
+            );
+            let record = &got[0].records[0];
+            assert!(record.line_truncated);
+            assert_eq!(record.line_bytes, Some(huge.len() as u64));
+            assert_eq!(record.line.len(), MAX_LINE_BYTES);
+            assert_eq!(got[0].truncated, 1);
+            assert_eq!(got[0].next_offset, huge.len() as u64 + 1);
+        }
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn a_secret_straddling_the_cut_is_redacted_whole() {
+        let mut line = "a".repeat(MAX_LINE_BYTES - 10).into_bytes();
+        line.extend_from_slice(b"KHOTAN_API_KEY=khk_live_abcdefghijklmnopqrstuvwxyz0123456789");
+        let (scrubbed, cut) = scrub_bounded(&line);
+        assert!(cut.is_some());
+        assert!(
+            !scrubbed.contains("khk_live_abcdef"),
+            "no fragment of the key survives"
+        );
+    }
+
+    #[test]
+    fn claude_records_carry_branch_commit_remote_harness_and_parent() {
+        let temp = temp_dir("claude-context");
+        let (dir, source, workspaces) = routed_claude(&temp);
+        let root_line = r#"{"type":"user","entrypoint":"t3-code","gitBranch":"feat/login","sessionId":"parent"}"#;
+        fs::write(dir.join("parent.jsonl"), format!("{root_line}\n")).unwrap();
+        let sub = dir.join("parent/subagents/agent-a1.jsonl");
+        fs::create_dir_all(sub.parent().unwrap()).unwrap();
+        fs::write(
+            &sub,
+            r#"{"type":"user","isSidechain":true,"entrypoint":"t3-code","gitBranch":"other","sessionId":"parent"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let offsets = Offsets::empty_at(&temp.join("state"));
+        let got = collect_new(&[source], &offsets, &workspaces, &["customer".into()]);
+        let root = got
+            .iter()
+            .find(|f| f.offset_key.ends_with("parent.jsonl"))
+            .unwrap();
+        let r = &root.records[0];
+        assert_eq!(r.branch.as_deref(), Some("feat/login"));
+        assert_eq!(r.commit.as_deref(), Some(SHA));
+        assert_eq!(r.harness.as_deref(), Some("t3-code"));
+        assert_eq!(r.parent_session_id, None);
+        assert_eq!(r.agent_role.as_deref(), Some("root"));
+        let child = got
+            .iter()
+            .find(|f| f.offset_key.ends_with("agent-a1.jsonl"))
+            .unwrap();
+        let c = &child.records[0];
+        assert_eq!(c.agent_role.as_deref(), Some("subagent"));
+        assert_eq!(c.thread_id.as_deref(), Some("parent"));
+        assert_eq!(c.parent_session_id.as_deref(), Some("parent"));
+        assert_eq!(c.branch.as_deref(), Some("other"));
+        assert_eq!(c.commit, None, "the checkout is on another branch");
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn codex_subagents_link_to_their_parent_across_passes() {
+        let temp = temp_dir("codex-lineage");
+        let workspace = temp.join("customer");
+        git_repo(&workspace, "main", SHA);
+        env_file(&workspace);
+        let root = temp.join("codex-sessions");
+        let day = root.join("2026/12/25");
+        fs::create_dir_all(&day).unwrap();
+        let meta = |id: &str, source: &str| {
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{}","originator":"codex_cli_rs","source":{source},"git":{{"branch":"main","commit_hash":"{SHA}","repository_url":"git@github.com:acme/customer.git"}}}}}}"#,
+                workspace.display()
+            )
+        };
+        let parent = day.join("rollout-2026-12-25T10-00-00-p-uuid.jsonl");
+        let child = day.join("rollout-2026-12-25T10-05-00-c-uuid.jsonl");
+        fs::write(&parent, meta("p-uuid", "\"cli\"") + "\n").unwrap();
+        fs::write(
+            &child,
+            meta(
+                "c-uuid",
+                r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p-uuid","depth":1}}}"#,
+            ) + "\n",
+        )
+        .unwrap();
+        let source = Source {
+            tool: "codex",
+            root: root.clone(),
+        };
+        let workspaces = WorkspaceIndex::from_candidates(vec![workspace]);
+        let mut offsets = Offsets::empty_at(&temp.join("state"));
+        let got = collect_new(
+            std::slice::from_ref(&source),
+            &offsets,
+            &workspaces,
+            &["customer".into()],
+        );
+        let c = got
+            .iter()
+            .find(|f| f.offset_key.ends_with("c-uuid.jsonl"))
+            .unwrap();
+        let r = &c.records[0];
+        assert_eq!(r.agent_role.as_deref(), Some("subagent"));
+        assert_eq!(
+            r.parent_session_id.as_deref(),
+            Some("rollout-2026-12-25T10-00-00-p-uuid")
+        );
+        assert_eq!(
+            r.thread_id.as_deref(),
+            Some("rollout-2026-12-25T10-00-00-p-uuid")
+        );
+        assert_eq!(r.harness.as_deref(), Some("codex-cli"));
+        assert_eq!(
+            r.remote.as_deref(),
+            Some("git@github.com:acme/customer.git")
+        );
+        for file in &got {
+            offsets.commit(file);
+        }
+
+        // A later pass starts mid-file and still knows the lineage.
+        fs::write(
+            &child,
+            fs::read_to_string(&child).unwrap() + "{\"type\":\"event_msg\"}\n",
+        )
+        .unwrap();
+        let later = collect_new(&[source], &offsets, &workspaces, &["customer".into()]);
+        let r = &later[0].records[0];
+        assert_eq!(r.agent_role.as_deref(), Some("subagent"));
+        assert_eq!(
+            r.parent_session_id.as_deref(),
+            Some("rollout-2026-12-25T10-00-00-p-uuid")
+        );
+        assert_eq!(r.branch.as_deref(), Some("main"));
+        let _ = fs::remove_dir_all(temp);
     }
 
     #[test]
@@ -629,10 +1342,7 @@ mod tests {
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         fs::write(&transcript, "{\"role\":\"user\"}\n").unwrap();
 
-        let offsets = Offsets {
-            map: HashMap::new(),
-            path: temp.join("offsets.json"),
-        };
+        let offsets = Offsets::empty_at(&temp.join("offsets"));
         let source = Source {
             tool: "cursor",
             root: source_root,
@@ -665,11 +1375,15 @@ mod tests {
         assert_eq!(blocked.len(), 1);
         assert!(!blocked[0].advance_unrouted);
         assert_eq!(
+            blocked[0].hold.as_ref().map(|h| h.reason),
+            Some(HoldReason::BadDestination)
+        );
+        assert_eq!(
             blocked[0].route_warning,
             Some(RouteWarning::new(
                 "customer",
                 "cursor",
-                "Repo found, dest file missing fields or conflicts"
+                HoldReason::BadDestination.means()
             ))
         );
 
@@ -684,13 +1398,18 @@ mod tests {
         );
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].route.is_none());
-        assert!(skipped[0].advance_unrouted);
+        assert!(
+            !skipped[0].advance_unrouted,
+            "a repo off the allow list is held, not dropped"
+        );
+        assert_eq!(skipped[0].next_offset, 0);
+        assert!(skipped[0].records.is_empty(), "a held file is not read");
         assert_eq!(
             skipped[0].route_warning,
             Some(RouteWarning::new(
                 "customer",
                 "cursor",
-                "Repo is real, but not on the allow list"
+                HoldReason::NotAllowed.means()
             ))
         );
         let _ = fs::remove_dir_all(temp);
@@ -707,10 +1426,7 @@ mod tests {
             .join("session.jsonl");
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         fs::write(&transcript, "{\"role\":\"user\"}\n").unwrap();
-        let offsets = Offsets {
-            map: HashMap::new(),
-            path: temp.join("offsets.json"),
-        };
+        let offsets = Offsets::empty_at(&temp.join("offsets"));
         let captured = collect_new(
             &[Source {
                 tool: "cursor",
@@ -721,13 +1437,17 @@ mod tests {
             &["empty-window".into()],
         );
         assert_eq!(captured.len(), 1);
-        assert!(captured[0].advance_unrouted);
+        assert!(!captured[0].advance_unrouted);
+        assert_eq!(
+            captured[0].hold.as_ref().map(|h| h.reason),
+            Some(HoldReason::NoProject)
+        );
         assert_eq!(
             captured[0].route_warning,
             Some(RouteWarning::new(
                 "empty-window",
                 "cursor",
-                "Chat has no project folder"
+                HoldReason::NoProject.means()
             ))
         );
         let _ = fs::remove_dir_all(temp);
@@ -754,10 +1474,7 @@ mod tests {
         let second = "{\"role\":\"assistant\"}\n";
         fs::write(&transcript, format!("{first}{second}")).unwrap();
 
-        let mut offsets = Offsets {
-            map: HashMap::new(),
-            path: temp.join("offsets.json"),
-        };
+        let mut offsets = Offsets::empty_at(&temp.join("offsets"));
         let source = Source {
             tool: "cursor",
             root: source_root.clone(),
@@ -811,10 +1528,7 @@ mod tests {
             tool: "devin",
             root,
         };
-        let mut offsets = Offsets {
-            map: HashMap::new(),
-            path: temp.join("offsets.json"),
-        };
+        let mut offsets = Offsets::empty_at(&temp.join("offsets"));
         let workspaces = WorkspaceIndex::default();
         let allow = ["customer".to_string()];
 
@@ -835,15 +1549,16 @@ mod tests {
 
         let skipped = collect_new(
             &[source],
-            &Offsets {
-                map: HashMap::new(),
-                path: temp.join("other.json"),
-            },
+            &Offsets::empty_at(&temp.join("other")),
             &workspaces,
             &["other".to_string()],
         );
         assert!(skipped[0].route.is_none());
-        assert!(skipped[0].advance_unrouted);
+        assert!(!skipped[0].advance_unrouted);
+        assert_eq!(
+            skipped[0].hold.as_ref().map(|h| h.reason),
+            Some(HoldReason::NotAllowed)
+        );
         let _ = fs::remove_dir_all(temp);
     }
 
@@ -866,10 +1581,7 @@ mod tests {
         fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         let line = r#"{"type":"turn_ended","status":"success"}"#;
         fs::write(&transcript, format!("{line}\n{line}\n")).unwrap();
-        let offsets = Offsets {
-            map: HashMap::new(),
-            path: temp.join("offsets.json"),
-        };
+        let offsets = Offsets::empty_at(&temp.join("offsets"));
         let captured = collect_new(
             &[Source {
                 tool: "cursor",

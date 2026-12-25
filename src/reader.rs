@@ -266,6 +266,7 @@ mod tests {
                 line: format!(
                     r#"{{"role":"user","message":{{"content":[{{"type":"text","text":"m{i}"}}]}}}}"#
                 ),
+                ..Default::default()
             })
             .collect();
         store::append_batch(&dir, "dev", &records).unwrap();

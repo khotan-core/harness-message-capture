@@ -70,6 +70,12 @@ pub fn start() -> Result<()> {
     if !already_loaded {
         crate::singleton::ensure_available()?;
     }
+    // The agent will not see this shell's CLAUDE_CONFIG_DIR or CODEX_HOME.
+    if let Ok(mut cfg) = crate::config::Config::load() {
+        if cfg.record_agent_homes() {
+            cfg.save()?;
+        }
+    }
 
     let exe = std::env::current_exe()
         .context("resolve current executable path")?

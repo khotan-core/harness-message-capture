@@ -316,6 +316,7 @@ mod tests {
             captured_at_ms: 42,
             line: r#"{"role":"user","message":{"content":[{"type":"text","text":"hello"}]}}"#
                 .into(),
+            ..Default::default()
         };
         let body = serde_json::json!({
             "device_id": "devabc",

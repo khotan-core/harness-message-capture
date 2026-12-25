@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Wire schema for newly captured records. Pending spool rows may still be `v1`.
-pub const SCHEMA: &str = "v2";
+pub const SCHEMA: &str = "v3";
 
 /// One captured, redacted transcript line plus provenance. Deliberately generic:
 /// the client stays dumb and ships redacted raw JSONL lines; the server parses
 /// per-tool semantics later.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Record {
     pub schema: String,
     pub tool: String,
@@ -26,6 +26,27 @@ pub struct Record {
     pub captured_at_ms: u128,
     /// Redacted JSONL line content.
     pub line: String,
+    /// Git remote of the checkout, with any credentials removed. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    /// Branch the session ran on, from the transcript or the checkout. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commit at capture time, when the source or checkout records one. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// What started the session, such as `t3-code` or `claude-code-cli`. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// Session that spawned this one, for a subagent. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// True when the observer cut `line` to fit one upload. v3.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub line_truncated: bool,
+    /// Size of the source line in bytes, set only when it was cut. v3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_bytes: Option<u64>,
 }
 
 pub fn now_ms() -> u128 {

@@ -35,6 +35,14 @@ pub struct Config {
     /// the folder leaf exactly. An empty list sends nothing.
     #[serde(default)]
     pub allow_repos: Vec<String>,
+    /// Claude Code config folders beyond `~/.claude`, recorded from
+    /// `CLAUDE_CONFIG_DIR` when `configure` or `start` runs. The LaunchAgent
+    /// does not inherit the shell's environment, so it reads them here.
+    #[serde(default)]
+    pub claude_config_dirs: Vec<PathBuf>,
+    /// Codex homes beyond `~/.codex`, recorded from `CODEX_HOME` the same way.
+    #[serde(default)]
+    pub codex_homes: Vec<PathBuf>,
 }
 
 fn default_poll_secs() -> u64 {
@@ -138,7 +146,42 @@ impl Config {
             out.push_str(&format!("    {},\n", toml_quote(name)));
         }
         out.push_str("]\n");
+        if !self.claude_config_dirs.is_empty() || !self.codex_homes.is_empty() {
+            out.push_str(
+                "\n# Custom agent folders, recorded from CLAUDE_CONFIG_DIR and CODEX_HOME.\n",
+            );
+            for (key, dirs) in [
+                ("claude_config_dirs", &self.claude_config_dirs),
+                ("codex_homes", &self.codex_homes),
+            ] {
+                out.push_str(&format!("{key} = [\n"));
+                for dir in dirs {
+                    out.push_str(&format!("    {},\n", toml_quote(&dir.to_string_lossy())));
+                }
+                out.push_str("]\n");
+            }
+        }
         out
+    }
+
+    /// Add the folders named by `CLAUDE_CONFIG_DIR` and `CODEX_HOME` in this
+    /// shell. Returns true when the config changed.
+    pub fn record_agent_homes(&mut self) -> bool {
+        let mut changed = false;
+        for (var, dirs) in [
+            ("CLAUDE_CONFIG_DIR", &mut self.claude_config_dirs),
+            ("CODEX_HOME", &mut self.codex_homes),
+        ] {
+            let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let dir = PathBuf::from(value);
+            if dir.is_absolute() && !dirs.contains(&dir) {
+                dirs.push(dir);
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn fresh(device_id: String) -> Config {
@@ -152,6 +195,8 @@ impl Config {
             throttle: ThrottleProfile::default(),
             search_roots: default_search_roots(),
             allow_repos: Vec::new(),
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         }
     }
 }
@@ -253,6 +298,8 @@ batch = 20
             throttle: ThrottleProfile::Balanced,
             search_roots: vec![PathBuf::from("/tmp/work")],
             allow_repos: vec!["podium".into(), "chief".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let body = cfg.render();
         assert!(body.contains("An empty list sends nothing."));

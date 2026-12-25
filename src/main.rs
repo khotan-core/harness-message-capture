@@ -1,11 +1,13 @@
 mod agent;
 mod capture;
 mod config;
+mod context;
 mod control;
 mod dashboard;
 mod destination;
 mod devin;
 mod docs;
+mod health;
 mod hooks;
 mod log;
 mod picker;
@@ -58,6 +60,7 @@ fn run() -> Result<()> {
         "receive" => receive_cmd(&args[2..]),
         "read" => read_cmd(&args[2..]),
         "clear-queue" => clear_queue(&args[2..]),
+        "discard-held" => discard_held(&args[2..]),
         "docs" => docs_cmd(&args[2..]),
         "repair-hooks" => repair_hooks(),
         "update" | "install" => update::run(&args[2..]),
@@ -99,6 +102,7 @@ fn print_help() {
            khotan-observer receive      Local ingest server (writes to an inbox dir)\n\
            khotan-observer read         Inspect inbox messages (--thread, --session, --tool)\n\
            khotan-observer clear-queue --yes  Permanently discard queued records\n\
+           khotan-observer discard-held --yes Never send chats now held for repos with no route\n\
            khotan-observer repair-hooks Remove agent hooks that call the retired Bun recorder\n"
     );
 }
@@ -249,6 +253,7 @@ fn configure(args: &[String]) -> Result<()> {
     }
     cfg.endpoint = None;
     cfg.token = None;
+    cfg.record_agent_homes();
     cfg.save()?;
     println!("configured. device_id={}", cfg.device_id);
     println!("config: {}", config::config_path().display());
@@ -479,9 +484,56 @@ fn status() -> Result<()> {
             println!("  {entry}");
         }
     }
-    let offsets = Offsets::load();
+    let mut offsets = Offsets::load();
+    offsets.prune_held();
     println!("tracked files: {}", offsets.len());
     println!("spool pending: {}", spool.pending());
+    let held = offsets.held();
+    if held.is_empty() {
+        println!("held chats   : none");
+    } else {
+        let bytes: u64 = held.values().map(|file| file.bytes).sum();
+        println!(
+            "held chats   : {} file(s), {} · sent once their repo routes, or run discard-held --yes",
+            held.len(),
+            log::human_bytes(bytes)
+        );
+        let mut by_reason: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+        for file in held.values() {
+            let entry = by_reason.entry(file.reason.means()).or_default();
+            entry.0 += 1;
+            entry.1 += file.bytes;
+        }
+        for (means, (files, bytes)) in by_reason {
+            println!("  {means}: {files} file(s), {}", log::human_bytes(bytes));
+        }
+    }
+    let health = health::load();
+    let ago = |ms: Option<u128>| match ms {
+        Some(ms) => format!(
+            "{} ago",
+            log::human_age(record::now_ms().saturating_sub(ms))
+        ),
+        None => "never".to_string(),
+    };
+    println!("last capture : {}", ago(health.last_capture_ms));
+    println!("last delivery: {}", ago(health.last_delivery_ms));
+    let last_heartbeat = health
+        .routes
+        .values()
+        .filter_map(|r| r.last_heartbeat_ms)
+        .max();
+    println!("last report  : {}", ago(last_heartbeat));
+    if let Some(error) = health
+        .routes
+        .values()
+        .filter_map(|r| r.last_heartbeat_error.as_deref())
+        .next()
+    {
+        println!("  report error: {error}");
+    }
+    println!("cut lines    : {}", health.truncated_total);
+    println!("quarantined  : {}", health::quarantined_records());
     println!(
         "legacy quarantine: {}",
         if spool.has_quarantine() {
@@ -519,11 +571,39 @@ fn run_once(args: &[String]) -> Result<()> {
     if !report(pass, &cfg.allow_repos, parsed.all_logs) {
         log::idle(offsets.len(), spool.pending());
     }
+    let workspaces = workspace::WorkspaceIndex::discover(&cfg.search_roots);
+    send_heartbeats(&cfg, &srcs, &mut offsets, &spool, &workspaces, false, true);
     Ok(())
 }
 
 /// How long the loop may sit quiet before printing proof-of-life.
 const IDLE_HEARTBEAT: Duration = Duration::from_secs(300);
+
+/// How often the loop asks whether any organization is due a heartbeat.
+const HEARTBEAT_CHECK: Duration = Duration::from_secs(60);
+
+/// Report capture health to every allowed organization that is due one. A
+/// failure prints once per attempt; it never stops capture.
+#[allow(clippy::too_many_arguments)]
+fn send_heartbeats(
+    cfg: &Config,
+    srcs: &[sources::Source],
+    offsets: &mut Offsets,
+    spool: &Spool,
+    workspaces: &workspace::WorkspaceIndex,
+    background: bool,
+    force: bool,
+) {
+    if offsets.prune_held() > 0 {
+        let _ = offsets.save();
+    }
+    let agent_loaded = background || agent::is_loaded();
+    for (label, reason) in
+        health::maybe_send(cfg, srcs, offsets, spool, workspaces, agent_loaded, force)
+    {
+        log::warn(&format!("{label} · health report not sent · {reason}"));
+    }
+}
 
 fn acquire_foreground_lock() -> Result<singleton::ObserverLock> {
     let released = agent::release_for_foreground()?;
@@ -611,6 +691,16 @@ fn watch(args: &[String]) -> Result<()> {
         log::warn("Paused · run `khotan-observer resume` or open `control`");
     }
 
+    send_heartbeats(
+        &cfg,
+        &srcs,
+        &mut offsets,
+        &spool,
+        &workspaces,
+        background,
+        false,
+    );
+    let mut last_heartbeat_check = std::time::Instant::now();
     let mut last_output = std::time::Instant::now();
     loop {
         let was_paused = cfg.paused;
@@ -691,6 +781,19 @@ fn watch(args: &[String]) -> Result<()> {
             if full {
                 last_full_scan = Some(std::time::Instant::now());
             }
+        }
+        // Paused devices still report, so Khotan shows them paused, not gone.
+        if last_heartbeat_check.elapsed() >= HEARTBEAT_CHECK {
+            send_heartbeats(
+                &cfg,
+                &srcs,
+                &mut offsets,
+                &spool,
+                &workspaces,
+                background,
+                false,
+            );
+            last_heartbeat_check = std::time::Instant::now();
         }
         if last_output.elapsed() >= IDLE_HEARTBEAT {
             log::idle(offsets.len(), spool.pending());
@@ -949,6 +1052,7 @@ fn scan_with_workspaces(
                 Ok(()) => {
                     repo_entry(&mut repos, &route.label, Some(file.tool)).captured +=
                         file.records.len();
+                    health::note_captured(file.tool, file.records.len());
                     offsets.commit(&file);
                     offsets_changed = true;
                 }
@@ -958,16 +1062,24 @@ fn scan_with_workspaces(
                 }
             },
             None => {
-                if let Some(warn) = &file.route_warning {
-                    let entry = repo_entry(&mut repos, &warn.label, Some(&warn.tool));
-                    entry.skipped += file.records.len();
-                    entry.set_means(log::Tone::Warning, warn.means.clone());
-                }
-                if file.advance_unrouted {
+                if file.hold.is_some() {
+                    // Report a held file once, and again only when it grows.
+                    if offsets.hold(&file) {
+                        if let (Some(warn), Some(hold)) = (&file.route_warning, &file.hold) {
+                            let entry = repo_entry(&mut repos, &warn.label, Some(&warn.tool));
+                            entry.held_bytes += hold.bytes;
+                            entry.set_means(log::Tone::Warning, warn.means.clone());
+                        }
+                    }
+                    offsets_changed = true;
+                } else if file.advance_unrouted {
                     offsets.commit(&file);
                     offsets_changed = true;
                 }
             }
+        }
+        if file.truncated > 0 {
+            health::note_truncated(file.truncated);
         }
     }
     if offsets_changed && offsets.save().is_err() {
@@ -1157,6 +1269,13 @@ fn drain_with_workspaces(
         }
     }
     done.extend(lanes);
+
+    for lane in &done {
+        health::note_delivered(&lane.route.id, lane.delivered.values().sum());
+        if let Some((log::Tone::Error | log::Tone::Warning, reason)) = &lane.means {
+            health::note_route_error(&lane.route.id, reason);
+        }
+    }
 
     done.into_iter()
         .filter(|lane| !lane.delivered.is_empty() || lane.means.is_some())
@@ -1510,6 +1629,25 @@ fn read_cmd(args: &[String]) -> Result<()> {
 }
 
 /// Permanently discard records that have not yet reached the ingest endpoint.
+/// Give up on held chats on purpose. Until this runs, a chat whose repo is not
+/// allowed or has no destination file stays recoverable from its transcript.
+fn discard_held(args: &[String]) -> Result<()> {
+    if args != ["--yes"] {
+        anyhow::bail!(
+            "refusing to discard held chats; rerun with `khotan-observer discard-held --yes`"
+        );
+    }
+    let _lock = singleton::acquire()?;
+    let mut offsets = Offsets::load();
+    let (files, bytes) = offsets.discard_held();
+    offsets.save()?;
+    println!(
+        "discarded {files} held file(s), {} that will never be sent",
+        log::human_bytes(bytes)
+    );
+    Ok(())
+}
+
 fn clear_queue(args: &[String]) -> Result<()> {
     if args != ["--yes"] {
         anyhow::bail!(
@@ -1635,7 +1773,235 @@ mod tests {
             seq: None,
             captured_at_ms: 1,
             line: line.into(),
+            ..Default::default()
         }
+    }
+
+    /// Records every request body by path. Answers the identity check with
+    /// `org_id` and everything else with 202.
+    type Requests = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn spawn_recorder(org_id: &'static str) -> (String, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 65536];
+                let (head_end, length) = loop {
+                    let Ok(count) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (end + 4, length);
+                    }
+                };
+                while data.len() < head_end + length {
+                    let Ok(count) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&chunk[..count]);
+                }
+                let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&data[head_end..]).to_string();
+                log.lock().unwrap().push((path.clone(), body));
+                let reply = if path == "/api/v1/me" {
+                    format!("{{\"organizationId\":\"{org_id}\"}}")
+                } else {
+                    "{\"accepted\":1,\"duplicates\":0}".to_string()
+                };
+                let status = if path == "/api/v1/me" {
+                    "200 OK"
+                } else {
+                    "202 Accepted"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (origin, seen)
+    }
+
+    /// End to end: one customer checkout, a session from each supported
+    /// harness, through capture, the spool, upload, and the heartbeat. This is
+    /// the check behind the capture matrix in README.md.
+    #[test]
+    fn every_harness_arrives_with_git_context_lineage_and_a_heartbeat() {
+        let temp = std::env::temp_dir().join(format!("hmc-e2e-{}", stamp()));
+        let (origin, seen) = spawn_recorder("org-e2e");
+        let workspace = temp.join("customer");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::create_dir_all(workspace.join(".git/refs/heads")).unwrap();
+        std::fs::write(workspace.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(workspace.join(".git/refs/heads/main"), format!("{sha}\n")).unwrap();
+        std::fs::write(
+            workspace.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/customer.git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("env.khotan.local"),
+            format!(
+                "KHOTAN_API_URL='{origin}'\nKHOTAN_API_KEY='e2e-key'\nKHOTAN_ORG_ID='org-e2e'\n"
+            ),
+        )
+        .unwrap();
+        let ws = workspace.display().to_string();
+
+        // Claude Code from T3 Code, plus a subagent.
+        let claude = temp.join("claude/projects");
+        let claude_dir = claude.join(workspace::encoded_path(&workspace, "claude"));
+        std::fs::create_dir_all(claude_dir.join("c-root/subagents")).unwrap();
+        let claude_line = |entry: &str| {
+            format!("{{\"type\":\"user\",\"entrypoint\":\"{entry}\",\"cwd\":\"{ws}\",\"gitBranch\":\"main\",\"sessionId\":\"c-root\"}}\n")
+        };
+        std::fs::write(claude_dir.join("c-root.jsonl"), claude_line("t3-code")).unwrap();
+        std::fs::write(
+            claude_dir.join("c-root/subagents/agent-1.jsonl"),
+            claude_line("t3-code"),
+        )
+        .unwrap();
+        // Codex CLI, plus a spawned subagent.
+        let codex = temp.join("codex/sessions");
+        std::fs::create_dir_all(codex.join("2026/12/25")).unwrap();
+        let meta = |id: &str, source: &str| {
+            format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{ws}\",\"originator\":\"codex_cli_rs\",\"source\":{source},\"git\":{{\"branch\":\"main\",\"commit_hash\":\"{sha}\"}}}}}}\n")
+        };
+        std::fs::write(
+            codex.join("2026/12/25/rollout-a-x-root.jsonl"),
+            meta("x-root", "\"cli\""),
+        )
+        .unwrap();
+        std::fs::write(
+            codex.join("2026/12/25/rollout-b-x-kid.jsonl"),
+            meta(
+                "x-kid",
+                "{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"x-root\"}}}",
+            ),
+        )
+        .unwrap();
+        // Cursor.
+        let cursor = temp.join("cursor/projects");
+        let cursor_file = cursor
+            .join(workspace::encoded_path(&workspace, "cursor"))
+            .join("agent-transcripts/k/k.jsonl");
+        std::fs::create_dir_all(cursor_file.parent().unwrap()).unwrap();
+        std::fs::write(&cursor_file, "{\"role\":\"user\"}\n").unwrap();
+
+        let srcs = vec![
+            sources::Source {
+                tool: "claude",
+                root: claude,
+            },
+            sources::Source {
+                tool: "codex",
+                root: codex,
+            },
+            sources::Source {
+                tool: "cursor",
+                root: cursor,
+            },
+        ];
+        let mut cfg = Config::fresh("device-e2e".into());
+        cfg.allow_repos = vec!["customer".into()];
+        cfg.search_roots = vec![temp.clone()];
+        let workspaces = workspace::WorkspaceIndex::from_candidates(vec![workspace.clone()]);
+        let spool = Spool::at(temp.join("state"));
+        let mut offsets = Offsets::empty_at(&temp.join("state"));
+        scan_with_workspaces(
+            &cfg,
+            &srcs,
+            &mut offsets,
+            &spool,
+            false,
+            &workspaces,
+            ScanFiles::Full,
+            CaptureQueue::Backlog,
+            true,
+        );
+        assert_eq!(spool.pending(), 0, "everything was delivered");
+        let failures = health::maybe_send(&cfg, &srcs, &offsets, &spool, &workspaces, true, true);
+        assert!(failures.is_empty(), "{failures:?}");
+
+        let seen = seen.lock().unwrap().clone();
+        let mut records: Vec<serde_json::Value> = Vec::new();
+        for (path, body) in seen.iter().filter(|(path, _)| path == "/ingest") {
+            let batch: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(batch["organization_id"], "org-e2e", "{path}");
+            records.extend(batch["records"].as_array().unwrap().iter().cloned());
+        }
+        assert_eq!(records.len(), 5);
+        for record in &records {
+            assert_eq!(record["schema"], "v3");
+            assert_eq!(record["branch"], "main", "{record}");
+            assert_eq!(record["commit"], sha, "{record}");
+            assert_eq!(
+                record["remote"], "git@github.com:acme/customer.git",
+                "{record}"
+            );
+        }
+        let by_session = |id: &str| {
+            records
+                .iter()
+                .find(|r| r["session_id"] == id)
+                .unwrap_or_else(|| panic!("no record for {id}"))
+                .clone()
+        };
+        assert_eq!(by_session("c-root")["harness"], "t3-code");
+        assert_eq!(by_session("agent-1")["parent_session_id"], "c-root");
+        assert_eq!(by_session("agent-1")["agent_role"], "subagent");
+        assert_eq!(by_session("rollout-a-x-root")["harness"], "codex-cli");
+        let kid = by_session("rollout-b-x-kid");
+        assert_eq!(kid["agent_role"], "subagent");
+        assert_eq!(kid["parent_session_id"], "rollout-a-x-root");
+        assert_eq!(kid["thread_id"], "rollout-a-x-root");
+        assert_eq!(by_session("k")["harness"], "cursor");
+
+        let (_, heartbeat) = seen
+            .iter()
+            .find(|(path, _)| path == "/api/v1/observer/heartbeat")
+            .expect("a heartbeat was sent");
+        let heartbeat: serde_json::Value = serde_json::from_str(heartbeat).unwrap();
+        assert_eq!(heartbeat["device_id"], "device-e2e");
+        assert_eq!(heartbeat["organization_id"], "org-e2e");
+        assert_eq!(heartbeat["route"]["pending"], 0);
+        assert!(heartbeat["last_delivery_ms"].as_u64().is_some());
+        let tools: Vec<&str> = heartbeat["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["tool"].as_str())
+            .collect();
+        assert!(
+            ["claude", "codex", "cursor"]
+                .iter()
+                .all(|t| tools.contains(t)),
+            "{tools:?}"
+        );
+        let text = heartbeat.to_string();
+        assert!(!text.contains("customer"), "no repository names: {text}");
+        assert!(!text.contains("e2e-key"), "no key");
+        let _ = std::fs::remove_dir_all(temp);
     }
 
     #[test]
@@ -1720,6 +2086,8 @@ mod tests {
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["aaa-sorts-first".into(), "zzz-sorts-last".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let drained = drain(&cfg, &spool, false);
 
@@ -1773,6 +2141,8 @@ mod tests {
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["pin-me".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let drained = drain(&cfg, &spool, false);
 
@@ -1808,6 +2178,8 @@ mod tests {
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["declared-mismatch".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let drained = drain(&cfg, &spool, false);
 
@@ -1843,6 +2215,8 @@ mod tests {
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["pinned".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let drained = drain(&cfg, &spool, false);
 
@@ -1909,6 +2283,8 @@ mod tests {
             throttle: throttle::ThrottleProfile::Fast,
             search_roots: vec![root.clone()],
             allow_repos: vec!["acme".into()],
+            claude_config_dirs: Vec::new(),
+            codex_homes: Vec::new(),
         };
         let drained = drain(&cfg, &spool, false);
 

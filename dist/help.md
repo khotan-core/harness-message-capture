@@ -14,7 +14,18 @@ Deliveries print in green. Warnings print in orange. Errors print in red.
 
 Each record names its root chat as `thread_id` and marks `agent_role` as
 `root` or `subagent`. `seq` is the byte offset of that line in the source file.
-For Devin, `seq` is the message's `node_id` in `sessions.db`.
+For Devin, `seq` is the message's `node_id` in `sessions.db`. A subagent also
+names its parent as `parent_session_id`, for Claude Code and Codex alike.
+
+Each record carries the session's `branch`, `commit`, and `remote` when the
+transcript or the checkout's `.git` folder records them, and the `harness` that
+started it, such as `t3-code`, `conductor`, `claude-code-cli`, or `codex-cli`.
+Remotes lose any user name and token before they leave the machine.
+
+A chat that has nowhere to go yet is **held**, not dropped. Its transcript
+stays where the agent wrote it, and the observer does not move past it. Allow
+the repo or add its env file later, and the held lines are sent then. To give
+up on them on purpose, run `khotan-observer discard-held --yes`.
 
 Default `run` and `run-once` print only repositories on the allow list.
 Their captures, uploads, and failures still print. Skip lines for other
@@ -26,10 +37,11 @@ Each workspace prints on its own line. The name in parentheses is the
 transcript source: `cursor`, `claude`, `codex`, or `devin`. Counts on that line
 belong to that folder and source only.
 
-`usi (cursor)   skipped 432   queued 200   (Repo is real, but not on the allow list)`
+`usi (cursor)   held 48 KB   queued 200   (Held: repo is not on the allow list)`
 
-`usi` is the folder name. Those 432 Cursor lines were not sent. The 200
-queued lines are leftovers from when that folder was allowed.
+`usi` is the folder name. 48 KB of its Cursor chats wait in their transcripts
+until you allow it. The 200 queued lines are leftovers from when that folder
+was allowed. A held folder prints once, and again only when its chats grow.
 
 `dev-serve-robotics   queued 188   (Host is up in DNS, port is closed)`
 
@@ -39,11 +51,13 @@ The endpoint did not accept those 188 lines. They stay on disk.
 
 `uploaded N` means those lines were sent to the customer endpoint.
 
+`held N KB` means that much transcript waits for a route. Nothing was lost.
+
 `skipped N` means lines were not sent.
 
 `queued N` means lines wait on disk because the endpoint did not accept them.
 
-`+N more   skipped M` means more skip-only folders were folded off this pass.
+`+N more   held M KB` means more held folders were folded off this pass.
 
 `idle (No new lines this pass · N files)` means the watcher is up and quiet.
 
@@ -80,25 +94,67 @@ GitHub Releases has a newer tagged build than this binary. Capture still
 runs. The line prints as a bright-red bar so it cannot hide in skip noise.
 Reinstall to pick up the new binary.
 
-## Skip reasons (orange)
+## Hold reasons (orange)
 
-`empty-window (cursor)   skipped 12   (Chat has no project folder)`
+A held chat is sent as soon as its reason goes away. `status` totals them under
+`held chats`. Before v0.1.31 these chats were skipped and lost.
+
+`empty-window (cursor)   held 3 KB   (Held: chat has no project folder)`
 
 The chat is not tied to a checkout. Cursor names that window `empty-window`.
+It is sent if the folder later becomes a repository with a destination.
 
-`podium-mirror (cursor)   skipped 40   (Repo is real, but not on the allow list)`
+`podium-mirror (cursor)   held 40 KB   (Held: repo is not on the allow list)`
 
 The folder exists. You did not select it in `configure`.
 
-`podium-automation (claude)   skipped 8   (Repo found, dest file missing fields or conflicts)`
+`podium-automation (claude)   held 8 KB   (Held: repo has no env.khotan.local)`
+
+The repository has no destination file. Add one, and its chats still on disk
+are sent on the next scan.
+
+`podium-automation (claude)   held 8 KB   (Held: dest file missing fields or conflicts)`
 
 The dest file is missing fields, or `env.khotan.local` and `.env.khotan.local`
-disagree. The observer does not advance the offset. It retries.
+disagree. Fix the file and the held lines go out.
 
-`empty-window (cursor)   skipped 4   (Same encoded path matches two checkouts)`
+`empty-window (cursor)   held 4 KB   (Held: same encoded path matches two checkouts)`
 
 Two checkouts encode to the same chat folder name. The observer does not guess.
-It does not advance the offset.
+
+Older builds printed these as `skipped`. The glossary keeps their old words so
+an old log still reads: `Chat has no project folder`, `Repo is real, but not on
+the allow list`, `Repo found, dest file missing fields or conflicts`, and
+`Same encoded path matches two checkouts`. One old example:
+`usi (cursor)   skipped 432   (Repo is real, but not on the allow list)`.
+
+## Long lines
+
+A transcript line longer than 128 KB is cut to 128 KB and sent with
+`line_truncated` and its full size in `line_bytes`. Redaction runs before the
+cut, so a secret at the edge is replaced whole. `status` counts these as `cut
+lines`. No line of any size stops a file from moving on.
+
+## Health reports
+
+Every 15 minutes, and even when nothing is queued, the observer sends each
+allowed organization a health report: device, version, owner, last capture,
+last delivery, pending count, held totals, cut lines, and quarantine count per
+source. It carries numbers and tool names only: no chat text, no file paths, no
+repository names, and no keys. Khotan marks a device stale after 48 hours of
+silence. `status` shows `last report`, and any error from the last attempt.
+
+`podium-automation · health report not sent · heartbeat 404`
+
+That Khotan server does not take health reports yet. Capture is unaffected.
+
+## Custom agent folders
+
+Claude Code and Codex can run from a custom folder (`CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`). The observer watches any `~/.claude-*` or `~/.codex-*` folder
+that holds transcripts. `configure` and `start` also record the two variables
+from your shell in `config.toml`, because the LaunchAgent cannot see them.
+Restart the observer after you add a folder.
 
 ## Delivery problems
 
@@ -118,7 +174,8 @@ keeps the lines)` — red.
 `podium-automation (One record was too big to send · ingest 413 · Body exceeded
 1mb limit)` — orange. Batches shrink themselves when a server refuses their
 size. A single line no batch size can carry moves to `quarantine/` so the rest
-of the queue keeps going.
+of the queue keeps going. `status` counts these as `quarantined`, and every
+health report carries the count, so a parked record never goes unseen.
 
 `podium-automation (Key resolves to a different org than this queue is bound to)`
 — red. The endpoint reported a different organization than the one declared in

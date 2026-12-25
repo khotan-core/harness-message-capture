@@ -73,6 +73,7 @@ khotan-observer docs      # what status and log lines mean
 khotan-observer stop
 khotan-observer uninstall
 khotan-observer clear-queue --yes  # permanently discard unsent records
+khotan-observer discard-held --yes # never send chats held for repos with no route
 khotan-observer repair-hooks       # remove hooks that call the retired Bun recorder
 
 # Local proof sink (optional): receive into a directory, then inspect.
@@ -89,6 +90,8 @@ or crashes.
 
 `clear-queue --yes` only discards records waiting in the local delivery queue.
 It does not delete the original AI-tool transcripts or reset their offsets.
+`discard-held --yes` moves held transcripts' offsets to their end, so chats now
+waiting for a route are never sent. It does not delete the transcripts either.
 
 ## Background control and throttling
 
@@ -178,9 +181,72 @@ Only directories that already exist on the machine are watched:
 | Tool        | Path                          |
 |-------------|-------------------------------|
 | Cursor      | `~/.cursor/projects/**/*.jsonl` |
-| Claude Code | `~/.claude/projects/**/*.jsonl` |
-| Codex       | `~/.codex/sessions/**/*.jsonl`  |
+| Claude Code | `~/.claude/projects/**/*.jsonl`, `~/.claude-*/projects`, `$CLAUDE_CONFIG_DIR/projects` |
+| Codex       | `~/.codex/sessions/**/*.jsonl`, `~/.codex-*/sessions`, `$CODEX_HOME/sessions` |
 | Devin CLI   | `~/.local/share/devin/cli/sessions.db` |
+
+The LaunchAgent does not inherit your shell's environment, so `configure` and
+`start` record `CLAUDE_CONFIG_DIR` and `CODEX_HOME` in `config.toml` as
+`claude_config_dirs` and `codex_homes`. Restart the observer after adding one.
+
+### Capture matrix
+
+Each record carries the session's `branch`, `commit`, and `remote` (without
+credentials), the `harness` that started it, and for a subagent its
+`parent_session_id`. The test
+`every_harness_arrives_with_git_context_lineage_and_a_heartbeat` in
+`src/main.rs` drives the captured rows end to end: transcript, spool, upload,
+and heartbeat, against a local server.
+
+| Harness | Provider | Captured | Branch | Commit | Harness name | Subagents linked | Checked by |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code in T3 Code | Anthropic | Yes | Every line (`gitBranch`) | From the checkout, on the same branch | `t3-code` | Yes, from `subagents/` | End-to-end test |
+| Claude Code CLI | Anthropic | Yes | Every line | From the checkout | `claude-code-cli` | Yes | Unit tests |
+| Claude Code in VS Code | Anthropic | Yes | Every line | From the checkout | `claude-code-vscode` | Yes | Unit tests |
+| Conductor (Claude Agent SDK) | Anthropic | Yes | Every line | From the checkout | `conductor`, from the workspace path | Yes | Unit tests |
+| Codex CLI | OpenAI | Yes | `session_meta.git` | `session_meta.git` | `codex-cli` | Yes, `thread_spawn.parent_thread_id` | End-to-end test |
+| Codex in T3 Code or VS Code | OpenAI | Yes | `session_meta.git` | `session_meta.git` | `t3-code`, `codex-vscode` | Yes | Unit tests |
+| Cursor agent | Cursor | Yes | From the checkout | From the checkout | `cursor` | Partly: Cursor records no parent | End-to-end test |
+| Devin CLI | Cognition | Yes | From the working folder | From the working folder | `devin-cli` | No subagents | Unit tests |
+| Custom `CLAUDE_CONFIG_DIR` or `CODEX_HOME` | Anthropic, OpenAI | Yes, once recorded or named `~/.claude-*` / `~/.codex-*` | As above | As above | As above | Yes | Unit tests |
+| Cursor chat (non-agent) and Cursor tab | Cursor | No: kept in SQLite, not JSONL | — | — | — | — | — |
+| Claude Desktop, ChatGPT app, web chats | Any | No: not on disk as transcripts | — | — | — | — | — |
+| Codex archived sessions (`~/.codex/archived_sessions`) | OpenAI | No: only live `sessions/` | — | — | — | — | — |
+
+"Unit tests" means the harness name, git context, and lineage rules for that
+row are tested in `src/context.rs` and `src/capture.rs`, but no recorded
+transcript from that harness runs through the whole pipeline yet.
+
+"From the checkout" means the observer reads the session folder's `.git`
+directly (`HEAD`, refs, `packed-refs`, linked worktrees). It never runs `git`.
+
+### Held chats
+
+A chat with nowhere to go is held, never dropped: the repo is off the allow
+list, it has no destination file, the file is incomplete, the chat has no
+project folder, or two checkouts encode the same. The observer leaves the
+transcript's offset where it is and reads nothing from it. When the reason goes
+away, the next scan sends everything still on disk. `status` totals held chats
+by reason; `discard-held --yes` gives up on them on purpose. A harness can still
+delete its own transcripts (Claude Code's `cleanupPeriodDays`), and then a held
+chat is gone with it.
+
+### Long lines
+
+A line longer than 128 KB is cut to 128 KB after redaction and sent with
+`line_truncated: true` and its original `line_bytes`. A line longer than the
+per-pass read budget is read to its end in 1 MB steps, so no line stops its file.
+
+### Health reports
+
+Every 15 minutes, and even when every queue is empty, the observer posts a
+health report to `POST /api/v1/observer/heartbeat` on each allowed
+organization. It carries the device id, computer name, login, version, whether
+the LaunchAgent is loaded, last capture and delivery times, pending count, and
+per-source counts of tracked, captured, held (by reason), cut, and quarantined
+records. It carries no transcript text, paths, repository names, or keys.
+Khotan lists devices under **Data → Implementation → Observers** and marks one
+stale after 48 hours without a report.
 
 Devin CLI keeps every session in one SQLite database. Its
 `transcripts/*.json` files exist only for sessions run with `--export`, so the
@@ -222,9 +288,9 @@ wrong organization. Declaring `KHOTAN_ORG_ID` is optional but keeps the stronger
 guarantee: a key pasted into the wrong repository is caught on the first upload,
 before any organization is pinned. API keys are read at send time; they are
 never copied into message records, queue metadata, or logs — a queue records
-only a non-reversible fingerprint of its key. Repositories without a valid
-destination are skipped and their offsets advance, so adding a destination later
-does not retroactively upload old chats.
+only a non-reversible fingerprint of its key. Chats from repositories without a
+valid destination are held, so adding a destination later uploads the chats
+still on disk.
 
 To choose which repositories upload, run `configure` and tick them in the list,
 or edit `allow_repos` in `~/.config/harness-message-capture/config.toml`. From
@@ -330,4 +396,6 @@ a workspace unless its repository contains a complete Khotan destination whose
 key the endpoint verifies before delivery, and the workspace matches
 `allow_repos` in the machine config. An empty allow list sends nothing. Secrets
 are scrubbed on-device before leaving the machine; see `src/redact.rs` for the
-pattern list.
+pattern list. A held chat is not copied anywhere: the observer only remembers
+where it stopped reading. Health reports carry counts and timestamps, never
+transcript text.

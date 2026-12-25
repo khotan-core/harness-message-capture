@@ -156,6 +156,18 @@ pub fn post_batch(
     classify_response(resp, "ingest")
 }
 
+const HEARTBEAT_PATH: &str = "/api/v1/observer/heartbeat";
+
+/// Post a capture-health report. It carries counts and timestamps only: no
+/// transcript content, no paths, and no key.
+pub fn post_heartbeat(route: &RouteRef, api_key: &str, body: &str) -> Upload {
+    let endpoint = format!("{}{HEARTBEAT_PATH}", route.api_url);
+    classify_response(
+        post_with_redirects(&route.api_url, &endpoint, api_key, body),
+        "heartbeat",
+    )
+}
+
 /// Replay a POST only for a 307/308 that stays on the configured origin.
 ///
 /// `ureq` deliberately returns a 307/308 response for requests with bodies,
@@ -365,6 +377,7 @@ mod tests {
             seq: None,
             captured_at_ms: 1,
             line: "{}".into(),
+            ..Default::default()
         }
     }
 
