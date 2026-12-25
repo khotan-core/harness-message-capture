@@ -233,10 +233,13 @@ chat is gone with it.
 
 ### Long lines
 
-A line longer than 128 KB is cut to 128 KB, redacted, and sent with
+A line longer than 128 KB is redacted whole, then sent in ordered parts of at
+most 128 KB. Each part carries `line_part` with the SHA-256 of the whole
+redacted line, its index, and the part count. The server joins the parts into
+one event. Only a line longer than 8 MB is cut to 128 KB and sent with
 `line_truncated: true` and its original `line_bytes`. A secret the cut splits
-is redacted, not sent in part. A line longer than the
-per-pass read budget is read to its end in 1 MB steps, so no line stops its file.
+is redacted, not sent in part. A line longer than the per-pass read budget is
+read to its end in 1 MB steps, so no line stops its file.
 
 ### Health reports
 

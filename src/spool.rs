@@ -1090,6 +1090,46 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_one_line_keep_their_order_across_small_batches() {
+        let state = temp_state("line-parts");
+        let route = route("one", "one");
+        let spool = Spool::at(state.clone());
+        let parts: Vec<Record> = (0..3)
+            .map(|index| Record {
+                seq: Some(7),
+                captured_at_ms: 42,
+                line_part: Some(crate::record::LinePart {
+                    id: "ab".repeat(32),
+                    index,
+                    count: 3,
+                }),
+                ..record(&format!("{index}").repeat(1000))
+            })
+            .collect();
+        spool.append(&route, &parts).unwrap();
+
+        // A budget that fits two parts sends them in two batches, in order.
+        let budget = serde_json::to_vec(&parts[0]).unwrap().len() * 2 + 64;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let batch = spool.peek_delivery_batch(&route, 10, budget).unwrap();
+            assert!(!batch.records.is_empty());
+            seen.extend(
+                batch
+                    .records
+                    .iter()
+                    .map(|r| r.line_part.clone().unwrap().index),
+            );
+            spool
+                .drop_delivery_front(&route, batch.kind, batch.records.len())
+                .unwrap();
+        }
+        assert_eq!(seen, vec![0, 1, 2]);
+        assert_eq!(spool.pending_for(&route), 0);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
     fn live_records_pass_backlog_and_both_queues_survive_restart() {
         let state = temp_state("live-priority");
         let route = route("one", "one");

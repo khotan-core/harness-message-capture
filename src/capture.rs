@@ -2,7 +2,7 @@ use crate::config::state_dir;
 use crate::context::{self, SessionContext};
 use crate::destination::{self, RouteRef};
 use crate::devin;
-use crate::record::{now_ms, Record, SCHEMA};
+use crate::record::{now_ms, LinePart, Record, SCHEMA};
 use crate::redact;
 use crate::sources::Source;
 use crate::workspace::WorkspaceIndex;
@@ -16,10 +16,15 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 const TEST_MAX_READ_PER_FILE: u64 = 4 * 1024 * 1024;
 
-/// Longest line sent whole. A longer line is cut to this many bytes and marked
-/// `line_truncated`, so one huge tool result always fits the smallest upload
-/// budget (256 KiB) after JSON escaping, and never parks in quarantine.
+/// Longest line sent in one record. A longer line goes in ordered parts of at
+/// most this many bytes, so each record fits the smallest upload budget
+/// (256 KiB) after JSON escaping, and never parks in quarantine.
 pub const MAX_LINE_BYTES: usize = 128 * 1024;
+
+/// Longest redacted line sent in parts. Matches the server's
+/// `MAX_RAW_LINE_BYTES`. A longer line is cut to `MAX_LINE_BYTES` and marked
+/// `line_truncated`.
+pub const MAX_PARTED_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Chunk size when reading on to the end of a line longer than the read budget.
 const LONG_LINE_CHUNK: usize = 1024 * 1024;
@@ -289,6 +294,8 @@ pub struct CapturedFile {
     pub context: Option<SessionContext>,
     /// Lines cut to `MAX_LINE_BYTES`.
     pub truncated: usize,
+    /// Lines sent in parts.
+    pub split: usize,
 }
 
 /// Read newly-appended complete lines without mutating offsets. The caller
@@ -464,6 +471,7 @@ fn read_devin_db(
                 advance_unrouted: false,
                 context: None,
                 truncated: 0,
+                split: 0,
             });
             continue;
         }
@@ -483,6 +491,7 @@ fn read_devin_db(
                 advance_unrouted: true,
                 context: None,
                 truncated: 0,
+                split: 0,
             });
             continue;
         };
@@ -492,12 +501,16 @@ fn read_devin_db(
             .map(context::git_info)
             .unwrap_or_default();
         let mut truncated = 0;
-        let records = nodes
-            .into_iter()
-            .map(|node| {
-                let (line, cut) = scrub_bounded(node.message.as_bytes());
-                truncated += usize::from(cut.is_some());
-                Record {
+        let mut split = 0;
+        let mut records = Vec::new();
+        for node in nodes {
+            let raw = node.message.as_bytes();
+            let outs = scrub_parts(raw, raw.len() as u64);
+            truncated += usize::from(outs.iter().any(|out| out.cut.is_some()));
+            split += usize::from(outs.len() > 1);
+            let captured_at_ms = now_ms();
+            for out in outs {
+                records.push(Record {
                     schema: SCHEMA.to_string(),
                     tool: src.tool.to_string(),
                     project: project.clone(),
@@ -505,18 +518,19 @@ fn read_devin_db(
                     thread_id: Some(session.id.clone()),
                     agent_role: Some("root".to_string()),
                     seq: Some(node.node_id),
-                    captured_at_ms: now_ms(),
-                    line,
+                    captured_at_ms,
+                    line: out.line,
                     remote: git.remote.clone(),
                     branch: git.branch.clone(),
                     commit: git.commit.clone(),
                     harness: context::harness_name("devin", None, None),
                     parent_session_id: None,
-                    line_truncated: cut.is_some(),
-                    line_bytes: cut,
-                }
-            })
-            .collect();
+                    line_truncated: out.cut.is_some(),
+                    line_bytes: out.cut,
+                    line_part: out.part,
+                });
+            }
+        }
         captured.push(CapturedFile {
             tool: src.tool,
             route: routing.route,
@@ -528,6 +542,7 @@ fn read_devin_db(
             advance_unrouted: false,
             context: None,
             truncated,
+            split,
         });
     }
     captured
@@ -566,29 +581,87 @@ fn end_of_last_line(path: &Path) -> Result<u64> {
     Ok(0)
 }
 
-/// Redact a line and cut it to `MAX_LINE_BYTES`. Returns the line and, when it
-/// was cut, the original size in bytes. A secret straddling the cut is
-/// redacted from what is left of it.
-fn scrub_bounded(raw: &[u8]) -> (String, Option<u64>) {
-    scrub_head(raw, raw.len() as u64)
+/// One record's worth of a source line.
+#[derive(Debug)]
+struct LineOut {
+    line: String,
+    part: Option<LinePart>,
+    /// The source line's size in bytes, set only when the line was cut.
+    cut: Option<u64>,
 }
 
-/// Like `scrub_bounded` for a line whose head is all we kept in memory.
-fn scrub_head(head: &[u8], total_len: u64) -> (String, Option<u64>) {
-    if total_len as usize <= MAX_LINE_BYTES && head.len() as u64 == total_len {
-        return (redact::scrub(&String::from_utf8_lossy(head)), None);
+/// Redact a line and fit it to records. A line up to `MAX_LINE_BYTES` after
+/// redaction goes whole. A longer one up to `MAX_PARTED_LINE_BYTES` goes in
+/// ordered parts. The whole line is redacted before it is split, so a secret
+/// across a part boundary is still redacted whole. Anything longer, or a line
+/// whose head is all we kept, is cut to `MAX_LINE_BYTES` as before.
+fn scrub_parts(head: &[u8], total_len: u64) -> Vec<LineOut> {
+    let whole = head.len() as u64 == total_len;
+    if whole && total_len as usize <= MAX_PARTED_LINE_BYTES {
+        let line = redact::scrub(&String::from_utf8_lossy(head));
+        if line.len() <= MAX_LINE_BYTES {
+            return vec![LineOut {
+                line,
+                part: None,
+                cut: None,
+            }];
+        }
+        if line.len() <= MAX_PARTED_LINE_BYTES {
+            return split_line(&line);
+        }
     }
-    // Send only bytes from before the cut, so nothing past it can slip in
-    // when a redaction shortens the text. A secret the cut splits cannot
-    // match its full pattern; `scrub_cut` takes whatever is left open.
+    vec![scrub_cut_head(head, total_len)]
+}
+
+/// Split a redacted line on character boundaries into parts of at most
+/// `MAX_LINE_BYTES`, each naming the SHA-256 of the whole line.
+fn split_line(line: &str) -> Vec<LineOut> {
+    let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+    let id: String = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    while start < line.len() {
+        let mut end = (start + MAX_LINE_BYTES).min(line.len());
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        pieces.push(&line[start..end]);
+        start = end;
+    }
+    let count = pieces.len() as u32;
+    pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, piece)| LineOut {
+            line: piece.to_string(),
+            part: Some(LinePart {
+                id: id.clone(),
+                index: index as u32,
+                count,
+            }),
+            cut: None,
+        })
+        .collect()
+}
+
+/// Cut a line to `MAX_LINE_BYTES` and redact what is left. Send only bytes
+/// from before the cut, so nothing past it can slip in when a redaction
+/// shortens the text. A secret the cut splits cannot match its full pattern;
+/// `scrub_cut` takes whatever is left open.
+fn scrub_cut_head(head: &[u8], total_len: u64) -> LineOut {
     let mut cut = head.len().min(MAX_LINE_BYTES);
     while cut > 0 && !is_utf8_start(head.get(cut).copied()) {
         cut -= 1;
     }
-    (
-        redact::scrub_cut(&String::from_utf8_lossy(&head[..cut])),
-        Some(total_len),
-    )
+    LineOut {
+        line: redact::scrub_cut(&String::from_utf8_lossy(&head[..cut])),
+        part: None,
+        cut: Some(total_len),
+    }
 }
 
 /// Whether a cut before this byte keeps whole UTF-8 characters.
@@ -597,10 +670,11 @@ fn is_utf8_start(byte: Option<u8>) -> bool {
 }
 
 /// Read on from the end of `head` to the end of a line longer than the read
-/// budget, keeping only enough of it to send. Returns the head and the line's
-/// full length, or `None` when the line is still being written.
+/// budget, keeping enough of it to choose between parts and a cut. Returns
+/// the head and the line's full length, or `None` when the line is still
+/// being written.
 fn read_long_line(file: &mut fs::File, mut head: Vec<u8>) -> Result<Option<(Vec<u8>, u64)>> {
-    let keep = MAX_LINE_BYTES;
+    let keep = MAX_PARTED_LINE_BYTES + 1;
     let mut total = head.len() as u64;
     head.truncate(keep);
     let mut chunk = vec![0u8; LONG_LINE_CHUNK];
@@ -671,6 +745,7 @@ fn read_file(
             advance_unrouted: false,
             context: None,
             truncated: 0,
+            split: 0,
         }));
     }
 
@@ -741,6 +816,7 @@ fn read_file(
 
     let mut records = Vec::new();
     let mut truncated = 0;
+    let mut split = 0;
     for (start, raw, total) in lines {
         let raw_text = String::from_utf8_lossy(&raw);
         context.observe(src.tool, &raw_text);
@@ -749,27 +825,33 @@ fn read_file(
             git_cwd = context.cwd.clone();
             git = git_for(&context);
         }
-        let (line, cut) = scrub_head(&raw, total);
-        truncated += usize::from(cut.is_some());
+        let outs = scrub_parts(&raw, total);
+        truncated += usize::from(outs.iter().any(|out| out.cut.is_some()));
+        split += usize::from(outs.len() > 1);
         let (branch, commit, remote) = context::merge_git(&context, &git);
-        records.push(Record {
-            schema: SCHEMA.to_string(),
-            tool: src.tool.to_string(),
-            project: provenance.project.clone(),
-            session_id: provenance.session_id.clone(),
-            thread_id: Some(provenance.thread_id.clone()),
-            agent_role: Some(provenance.agent_role.clone()),
-            seq: Some(offset + start as u64),
-            captured_at_ms: now_ms(),
-            line,
-            remote,
-            branch,
-            commit,
-            harness: context.harness_name(src.tool),
-            parent_session_id: context.parent_session_id.clone(),
-            line_truncated: cut.is_some(),
-            line_bytes: cut,
-        });
+        let captured_at_ms = now_ms();
+        let harness = context.harness_name(src.tool);
+        for out in outs {
+            records.push(Record {
+                schema: SCHEMA.to_string(),
+                tool: src.tool.to_string(),
+                project: provenance.project.clone(),
+                session_id: provenance.session_id.clone(),
+                thread_id: Some(provenance.thread_id.clone()),
+                agent_role: Some(provenance.agent_role.clone()),
+                seq: Some(offset + start as u64),
+                captured_at_ms,
+                line: out.line,
+                remote: remote.clone(),
+                branch: branch.clone(),
+                commit: commit.clone(),
+                harness: harness.clone(),
+                parent_session_id: context.parent_session_id.clone(),
+                line_truncated: out.cut.is_some(),
+                line_bytes: out.cut,
+                line_part: out.part,
+            });
+        }
     }
 
     Ok(Some(CapturedFile {
@@ -783,6 +865,7 @@ fn read_file(
         advance_unrouted: false,
         context: Some(context),
         truncated,
+        split,
     }))
 }
 
@@ -1233,7 +1316,7 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_line_is_cut_to_the_send_limit_and_marked() {
+    fn a_huge_line_is_sent_whole_in_ordered_parts() {
         let temp = temp_dir("huge-line");
         let (dir, source, workspaces) = routed_claude(&temp);
         let transcript = dir.join("s.jsonl");
@@ -1248,13 +1331,155 @@ mod tests {
                 &["customer".into()],
                 budget,
             );
-            let record = &got[0].records[0];
-            assert!(record.line_truncated);
-            assert_eq!(record.line_bytes, Some(huge.len() as u64));
-            assert_eq!(record.line.len(), MAX_LINE_BYTES);
-            assert_eq!(got[0].truncated, 1);
+            let records = &got[0].records;
+            assert_eq!(records.len(), 4);
+            let joined: String = records.iter().map(|record| record.line.as_str()).collect();
+            assert_eq!(joined, huge);
+            let id = sha256_hex(&huge);
+            for (index, record) in records.iter().enumerate() {
+                assert!(record.line.len() <= MAX_LINE_BYTES);
+                assert!(!record.line_truncated);
+                assert_eq!(record.line_bytes, None);
+                assert_eq!(record.seq, Some(0));
+                assert_eq!(record.captured_at_ms, records[0].captured_at_ms);
+                assert_eq!(
+                    record.line_part,
+                    Some(LinePart {
+                        id: id.clone(),
+                        index: index as u32,
+                        count: 4
+                    })
+                );
+            }
+            assert_eq!(got[0].truncated, 0);
+            assert_eq!(got[0].split, 1);
             assert_eq!(got[0].next_offset, huge.len() as u64 + 1);
         }
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    fn sha256_hex(text: &str) -> String {
+        ring::digest::digest(&ring::digest::SHA256, text.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_line_that_fits_one_record_has_no_part() {
+        let outs = scrub_parts(b"{\"a\":1}", 7);
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].part.is_none());
+        assert!(outs[0].cut.is_none());
+    }
+
+    #[test]
+    fn parts_never_split_a_utf8_character() {
+        // Two-, three-, and four-byte characters cross every part boundary.
+        let line = format!("{{\"t\":\"{}\"}}", "é日🙂".repeat(MAX_LINE_BYTES / 3));
+        let outs = scrub_parts(line.as_bytes(), line.len() as u64);
+        assert!(outs.len() > 1);
+        let mut joined = String::new();
+        for out in &outs {
+            assert!(out.line.len() <= MAX_LINE_BYTES);
+            assert!(std::str::from_utf8(out.line.as_bytes()).is_ok());
+            joined.push_str(&out.line);
+        }
+        assert_eq!(joined, line);
+        assert_eq!(outs[0].part.as_ref().unwrap().count as usize, outs.len());
+    }
+
+    #[test]
+    fn a_secret_across_a_part_boundary_is_redacted_whole() {
+        let mut line = "a".repeat(MAX_LINE_BYTES - 10).into_bytes();
+        line.extend_from_slice(
+            b"KHOTAN_API_KEY=khk_live_abcdefghijklmnopqrstuvwxyz0123456789 tail",
+        );
+        let outs = scrub_parts(&line, line.len() as u64);
+        let joined: String = outs.iter().map(|out| out.line.as_str()).collect();
+        assert!(outs.iter().all(|out| out.cut.is_none()));
+        for out in &outs {
+            assert!(!out.line.contains("khk_live"), "no part holds a fragment");
+            assert!(!out.line.contains("0123456789"));
+        }
+        assert!(!joined.contains("khk_live_abcdef"));
+        assert!(joined.ends_with(" tail"));
+    }
+
+    #[test]
+    fn a_line_over_the_part_cap_is_cut_and_marked() {
+        let line = "b".repeat(MAX_PARTED_LINE_BYTES + 1);
+        let outs = scrub_parts(line.as_bytes(), line.len() as u64);
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].part.is_none());
+        assert_eq!(outs[0].cut, Some(line.len() as u64));
+        assert_eq!(outs[0].line.len(), MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn a_line_over_the_part_cap_in_a_file_is_cut_and_marked() {
+        let temp = temp_dir("over-cap-line");
+        let (dir, source, workspaces) = routed_claude(&temp);
+        let transcript = dir.join("s.jsonl");
+        let huge = "c".repeat(MAX_PARTED_LINE_BYTES + 10);
+        fs::write(&transcript, format!("{huge}\n{{\"after\":1}}\n")).unwrap();
+        let offsets = Offsets::empty_at(&temp.join("state"));
+        let got = collect_new_bounded(
+            std::slice::from_ref(&source),
+            &offsets,
+            &workspaces,
+            &["customer".into()],
+            4096,
+        );
+        let record = &got[0].records[0];
+        assert!(record.line_truncated);
+        assert!(record.line_part.is_none());
+        assert_eq!(record.line_bytes, Some(huge.len() as u64));
+        assert_eq!(record.line.len(), MAX_LINE_BYTES);
+        assert_eq!(got[0].truncated, 1);
+        assert_eq!(got[0].split, 0);
+        assert_eq!(got[0].next_offset, huge.len() as u64 + 1);
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn a_long_devin_message_goes_in_parts() {
+        let temp = temp_dir("devin-long");
+        let workspace = temp.join("customer");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(
+            workspace.join("env.khotan.local"),
+            "KHOTAN_API_URL='https://customer.example'\nKHOTAN_API_KEY='fake-key'\nKHOTAN_ORG_ID='org-test'\n",
+        )
+        .unwrap();
+        let root = temp.join("devin-cli");
+        fs::create_dir_all(&root).unwrap();
+        let content = "d".repeat(2 * MAX_LINE_BYTES + 5);
+        crate::devin::tests::fixture_db_with_message(&root, &workspace, &content);
+        let source = Source {
+            tool: "devin",
+            root,
+        };
+        let offsets = Offsets::empty_at(&temp.join("offsets"));
+        let got = collect_new(
+            std::slice::from_ref(&source),
+            &offsets,
+            &WorkspaceIndex::default(),
+            &["customer".to_string()],
+        );
+        let parts: Vec<_> = got[0]
+            .records
+            .iter()
+            .filter(|record| record.line_part.is_some())
+            .collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|record| record.seq == Some(1)));
+        let joined: String = parts.iter().map(|record| record.line.as_str()).collect();
+        assert!(joined.contains(&content));
+        assert_eq!(parts[0].line_part.as_ref().unwrap().id, sha256_hex(&joined));
+        assert_eq!(got[0].split, 1);
+        assert_eq!(got[0].records.last().unwrap().seq, Some(2));
         let _ = fs::remove_dir_all(temp);
     }
 
@@ -1262,10 +1487,10 @@ mod tests {
     fn a_secret_straddling_the_cut_is_redacted_whole() {
         let mut line = "a".repeat(MAX_LINE_BYTES - 10).into_bytes();
         line.extend_from_slice(b"KHOTAN_API_KEY=khk_live_abcdefghijklmnopqrstuvwxyz0123456789");
-        let (scrubbed, cut) = scrub_bounded(&line);
-        assert!(cut.is_some());
+        let out = scrub_cut_head(&line, line.len() as u64);
+        assert!(out.cut.is_some());
         assert!(
-            !scrubbed.contains("khk_live_abcdef"),
+            !out.line.contains("khk_live_abcdef"),
             "no fragment of the key survives"
         );
 
@@ -1273,8 +1498,7 @@ mod tests {
         let mut line = "password=\"x\" ".repeat(2000).into_bytes();
         line.extend("a".repeat(MAX_LINE_BYTES - line.len() - 8).bytes());
         line.extend_from_slice(b"ghp_abcdefghijklmnopqrstuvwxyz0123456789 tail");
-        let (scrubbed, cut) = scrub_bounded(&line);
-        assert!(cut.is_some());
+        let scrubbed = scrub_cut_head(&line, line.len() as u64).line;
         assert!(
             !scrubbed.contains("ghp_"),
             "{}",

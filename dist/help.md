@@ -130,10 +130,12 @@ the allow list`, `Repo found, dest file missing fields or conflicts`, and
 
 ## Long lines
 
-A transcript line longer than 128 KB is cut to 128 KB and sent with
-`line_truncated` and its full size in `line_bytes`. A secret the cut splits is
-redacted, not sent in part. `status` counts these as `cut
-lines`. No line of any size stops a file from moving on.
+A transcript line longer than 128 KB is redacted whole and sent in ordered
+parts of at most 128 KB, each with `line_part`. The server joins them into one
+event. `status` counts these as `split lines`. Only a line longer than 8 MB is
+cut to 128 KB and sent with `line_truncated` and its full size in
+`line_bytes`. A secret the cut splits is redacted, not sent in part. `status`
+counts these as `cut lines`. No line of any size stops a file from moving on.
 
 ## Health reports
 

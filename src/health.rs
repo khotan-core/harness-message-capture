@@ -57,6 +57,9 @@ pub struct Health {
     pub last_delivery_ms: Option<u128>,
     #[serde(default)]
     pub truncated_total: u64,
+    /// Long lines sent in ordered parts.
+    #[serde(default)]
+    pub split_total: u64,
     #[serde(default)]
     pub tools: BTreeMap<String, ToolHealth>,
     #[serde(default)]
@@ -129,6 +132,10 @@ pub fn note_captured(tool: &str, records: usize) {
 
 pub fn note_truncated(lines: usize) {
     update(|health| health.truncated_total += lines as u64);
+}
+
+pub fn note_split(lines: usize) {
+    update(|health| health.split_total += lines as u64);
 }
 
 pub fn note_delivered(route_id: &str, records: usize) {
@@ -418,6 +425,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("hmc-health-{name}-{stamp}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn split_lines_count_and_default_to_zero() {
+        let dir = temp_dir("split");
+        fs::write(path_in(&dir), r#"{"truncated_total":1}"#).unwrap();
+        assert_eq!(load_at(&dir).split_total, 0);
+        update_at(&dir, |health| health.split_total += 1);
+        update_at(&dir, |health| health.split_total += 2);
+        let health = load_at(&dir);
+        assert_eq!(health.split_total, 3);
+        assert_eq!(health.truncated_total, 1);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

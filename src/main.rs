@@ -533,6 +533,7 @@ fn status() -> Result<()> {
         println!("  report error: {error}");
     }
     println!("cut lines    : {}", health.truncated_total);
+    println!("split lines  : {}", health.split_total);
     println!("quarantined  : {}", health::quarantined_records());
     println!(
         "legacy quarantine: {}",
@@ -1055,6 +1056,9 @@ fn scan_with_workspaces(
                     health::note_captured(file.tool, file.records.len());
                     if file.truncated > 0 {
                         health::note_truncated(file.truncated);
+                    }
+                    if file.split > 0 {
+                        health::note_split(file.split);
                     }
                     offsets.commit(&file);
                     offsets_changed = true;
@@ -1952,7 +1956,7 @@ mod tests {
         }
         assert_eq!(records.len(), 5);
         for record in &records {
-            assert_eq!(record["schema"], "v3");
+            assert_eq!(record["schema"], "v4");
             assert_eq!(record["branch"], "main", "{record}");
             assert_eq!(record["commit"], sha, "{record}");
             assert_eq!(

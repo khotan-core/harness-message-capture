@@ -28,6 +28,8 @@ fs2 = "0.4.3"
 # Already in the tree through fs2. Used only for terminal raw mode, which keeps
 # the `configure` picker off a TUI crate.
 libc = "0.2"
+# Already in the tree through rustls. SHA-256 for line part ids.
+ring = "0.17"
 
 # Optimize hard for a small, low-memory always-on daemon.
 [profile.release]

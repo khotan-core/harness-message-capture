@@ -176,6 +176,24 @@ pub mod tests {
     const RESULT: &str =
         r#"{"message_id":"m-result","role":"tool","content":"README.md","tool_call_id":"exec:0"}"#;
 
+    /// A session whose user turn is `content`, for long-line tests.
+    pub fn fixture_db_with_message(dir: &Path, working_directory: &Path, content: &str) -> PathBuf {
+        let db = dir.join(DB_NAME);
+        let wd = working_directory.display();
+        let mut sql = String::from(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, main_chain_id INTEGER);\n\
+             CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, node_id INTEGER NOT NULL, parent_node_id INTEGER, chat_message TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(session_id, node_id));\n",
+        );
+        sql.push_str(&format!(
+            "INSERT INTO sessions VALUES ('quiet-otter', '{wd}', 2);\n"
+        ));
+        sql.push_str(&insert(0, None, &msg("m-sys", "system", "You are Devin.")));
+        sql.push_str(&insert(1, Some(0), &msg("m-user", "user", content)));
+        sql.push_str(&insert(2, Some(1), &msg("m-done", "assistant", "DONE")));
+        run_sql(&db, &sql);
+        db
+    }
+
     fn msg(id: &str, role: &str, content: &str) -> String {
         format!(r#"{{"message_id":"{id}","role":"{role}","content":"{content}"}}"#)
     }

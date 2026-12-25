@@ -173,6 +173,7 @@ dependencies = [
  "notify",
  "owo-colors",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "toml",

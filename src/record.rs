@@ -1,7 +1,20 @@
 use serde::{Deserialize, Serialize};
 
 /// Wire schema for newly captured records. Pending spool rows may still be `v1`.
-pub const SCHEMA: &str = "v3";
+/// v4 adds `line_part`.
+pub const SCHEMA: &str = "v4";
+
+/// One part of a long line sent in ordered parts. Every part of one line
+/// shares `seq` and `captured_at_ms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinePart {
+    /// Lowercase hex SHA-256 of the whole redacted line.
+    pub id: String,
+    /// This part's position, from 0.
+    pub index: u32,
+    /// How many parts the line has.
+    pub count: u32,
+}
 
 /// One captured, redacted transcript line plus provenance. Deliberately generic:
 /// the client stays dumb and ships redacted raw JSONL lines; the server parses
@@ -47,6 +60,9 @@ pub struct Record {
     /// Size of the source line in bytes, set only when it was cut. v3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_bytes: Option<u64>,
+    /// Set when `line` is one part of a long line. The server joins the parts. v4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_part: Option<LinePart>,
 }
 
 pub fn now_ms() -> u128 {
@@ -73,5 +89,33 @@ mod tests {
         assert_eq!(out["thread_id"], serde_json::Value::Null);
         assert_eq!(out["agent_role"], serde_json::Value::Null);
         assert_ne!(out["seq"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn line_part_is_left_out_when_absent_and_round_trips_when_set() {
+        let record = Record {
+            schema: SCHEMA.to_string(),
+            line: "{}".to_string(),
+            ..Record::default()
+        };
+        let out = serde_json::to_value(&record).unwrap();
+        assert!(out.get("line_part").is_none());
+
+        let part = LinePart {
+            id: "ab".repeat(32),
+            index: 1,
+            count: 3,
+        };
+        let record = Record {
+            line_part: Some(part.clone()),
+            ..record
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        let back: Record = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.line_part, Some(part));
+        assert_eq!(
+            serde_json::to_value(&record).unwrap()["line_part"],
+            serde_json::json!({ "id": "ab".repeat(32), "index": 1, "count": 3 })
+        );
     }
 }
